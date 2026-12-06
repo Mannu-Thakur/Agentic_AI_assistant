@@ -34,6 +34,32 @@ logger = logging.getLogger("app.api.auth")
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 security = HTTPBearer()
 
+
+def _cookie_secure(request: Request) -> bool:
+    return request.url.scheme == "https" or settings.ENVIRONMENT in ("staging", "production")
+
+
+def _set_refresh_cookie(response: Response, request: Request, refresh_token: str) -> None:
+    response.set_cookie(
+        key="refresh_token",
+        value=refresh_token,
+        httponly=True,
+        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
+        samesite=settings.COOKIE_SAMESITE,
+        secure=_cookie_secure(request),
+        path="/",
+    )
+
+
+def _clear_refresh_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(
+        key="refresh_token",
+        path="/",
+        httponly=True,
+        samesite=settings.COOKIE_SAMESITE,
+        secure=_cookie_secure(request),
+    )
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -156,15 +182,7 @@ async def login(
     refresh_token = create_refresh_token(user.id, expires_delta=refresh_token_expires)
     
     # Set Refresh Token in HTTP-Only cookie for security (scoped to root path)
-    response.set_cookie(
-        key="refresh_token",
-        value=refresh_token,
-        httponly=True,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
-        samesite=settings.COOKIE_SAMESITE,
-        secure=request.url.scheme == "https" or settings.ENVIRONMENT in ("staging", "production"),
-        path="/",
-    )
+    _set_refresh_cookie(response, request, refresh_token)
     
     return Token(
         access_token=access_token,
@@ -187,7 +205,7 @@ async def refresh_token(
         refresh_token = request.headers.get("x-refresh-token")
 
     if not refresh_token:
-        response.delete_cookie("refresh_token", path="/")
+        _clear_refresh_cookie(response, request)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing refresh token"
@@ -212,7 +230,7 @@ async def refresh_token(
         except Exception:
             pass
 
-        response.delete_cookie("refresh_token", path="/")
+        _clear_refresh_cookie(response, request)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token has been revoked"
@@ -220,7 +238,7 @@ async def refresh_token(
 
     user_id = verify_token(refresh_token, "refresh")
     if not user_id:
-        response.delete_cookie("refresh_token", path="/")
+        _clear_refresh_cookie(response, request)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired refresh token"
@@ -228,7 +246,7 @@ async def refresh_token(
         
     # Check if the user session has been globally revoked
     if await is_token_blacklisted(f"user_revoked:{user_id}"):
-        response.delete_cookie("refresh_token", path="/")
+        _clear_refresh_cookie(response, request)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session has been revoked"
@@ -236,7 +254,7 @@ async def refresh_token(
         
     user = await AuthService.get_user_by_id(db, user_id)
     if not user:
-        response.delete_cookie("refresh_token", path="/")
+        _clear_refresh_cookie(response, request)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found"
@@ -248,15 +266,7 @@ async def refresh_token(
     access_token = create_access_token(user.id)
     new_refresh_token = create_refresh_token(user.id)
     
-    response.set_cookie(
-        key="refresh_token",
-        value=new_refresh_token,
-        httponly=True,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
-        samesite=settings.COOKIE_SAMESITE,
-        secure=request.url.scheme == "https" or settings.ENVIRONMENT in ("staging", "production"),
-        path="/",
-    )
+    _set_refresh_cookie(response, request, new_refresh_token)
     
     return Token(
         access_token=access_token,
@@ -293,12 +303,7 @@ async def logout(
     client_ip = request.client.host if request.client else "unknown"
     await AuditService.log_event(db, user_id, "logout", {}, client_ip)
 
-    response.delete_cookie(
-        key="refresh_token",
-        httponly=True,
-        samesite="lax",
-        secure=request.url.scheme == "https" or settings.ENVIRONMENT in ("staging", "production")
-    )
+    _clear_refresh_cookie(response, request)
     return {"detail": "Successfully logged out."}
 
 @router.get("/oauth/google")
@@ -502,15 +507,7 @@ async def google_callback(
     access_token = create_access_token(user.id)
     refresh_token = create_refresh_token(user.id)
     
-    response.set_cookie(
-        key="refresh_token",
-        value=refresh_token,
-        httponly=True,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
-        samesite=settings.COOKIE_SAMESITE,
-        secure=request.url.scheme == "https" or settings.ENVIRONMENT in ("staging", "production"),
-        path="/",
-    )
+    _set_refresh_cookie(response, request, refresh_token)
     
     return Token(
         access_token=access_token,
@@ -731,15 +728,7 @@ async def github_callback(
     access_token = create_access_token(user.id)
     refresh_token = create_refresh_token(user.id)
     
-    response.set_cookie(
-        key="refresh_token",
-        value=refresh_token,
-        httponly=True,
-        max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
-        samesite=settings.COOKIE_SAMESITE,
-        secure=request.url.scheme == "https" or settings.ENVIRONMENT in ("staging", "production"),
-        path="/",
-    )
+    _set_refresh_cookie(response, request, refresh_token)
     
     return Token(
         access_token=access_token,
@@ -811,7 +800,7 @@ async def forgot_password(
         if parsed.scheme and parsed.netloc:
             candidate_origin = f"{parsed.scheme}://{parsed.netloc}"
             allowed_origins = [o.rstrip('/') for o in (settings.BACKEND_CORS_ORIGINS or [])] + [base_url]
-            if candidate_origin in allowed_origins or candidate_origin.endswith(".vercel.app"):
+            if candidate_origin in allowed_origins:
                 base_url = candidate_origin
 
     # User lookup

@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     PROJECT_NAME: str = "Flagship Agentic AI Workspace"
     API_V1_STR: str = "/api/v1"
     ENVIRONMENT: str = "development"  # development | staging | production
+    DEBUG: bool = False
 
     # Security & JWT
     SECRET_KEY: str = _DEFAULT_SECRET_KEY
@@ -71,7 +72,9 @@ class Settings(BaseSettings):
     JWT_AUDIENCE: str = "flagship-app"
 
     # Cookie Configuration
-    COOKIE_SAMESITE: str = "lax"  # "lax" for same-domain/proxy, "none" for cross-origin credentials
+    # Use "none" (requires Secure=True) when backend and frontend are on different origins
+    # (e.g. Render backend + Vercel frontend). Set COOKIE_SAMESITE=none in production env vars.
+    COOKIE_SAMESITE: str = "lax"  # override to "none" in production via env var
 
 
     # CORS

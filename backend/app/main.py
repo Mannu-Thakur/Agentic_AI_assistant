@@ -119,6 +119,8 @@ async def lifespan(app: FastAPI):
     """Run safe database schema migrations on startup."""
     import asyncio
     try:
+        # Import optional ORM models before running migrations so create_all registers every table once.
+        from app.proactive.db_models import ProactiveAlertRecord  # noqa: F401
         run_schema_migrations()
         logger.info("Schema migrations completed successfully.")
     except Exception as e:
@@ -194,15 +196,6 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Background health-check task failed to start (non-fatal): {_bg_err}")
 
 
-    # ── Proactive Intelligence Engine — ORM table + background scheduler ────────
-    try:
-        # Import the ORM model so it registers with Base.metadata on startup
-        from app.proactive.db_models import ProactiveAlertRecord  # noqa: F401
-        run_schema_migrations()   # adds proactive_alerts table if it doesn't exist
-        logger.info("[Proactive] DB table ensured.")
-    except Exception as _pie_err:
-        logger.warning(f"[Proactive] ORM setup warning (non-fatal): {_pie_err}")
-
     # Start the proactive intelligence background scheduler task
     proactive_task = None
     try:
@@ -233,13 +226,14 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
 
-    # Shutdown: cancel task
-    if bg_task is not None:
-        bg_task.cancel()
-        try:
-            await bg_task
-        except asyncio.CancelledError:
-            pass
+    # Shutdown background tasks
+    for _task in (bg_task, proactive_task):
+        if _task is not None:
+            _task.cancel()
+            try:
+                await _task
+            except asyncio.CancelledError:
+                pass
 
     # Shutdown job queue worker
     if settings.ENABLE_MISSION_MODE:
@@ -257,9 +251,9 @@ async def lifespan(app: FastAPI):
 #  FastAPI app
 # ─────────────────────────────────────────────────────────────────────────────
 
-# M-1 FIX: Hide OpenAPI documentation in production to avoid exposing API surface.
-# Docs are only available when DEBUG=True (local development).
-_is_debug = getattr(settings, "DEBUG", False)
+# M-1 FIX: Hide OpenAPI documentation in staging/production to avoid exposing API surface.
+# Docs are only available when DEBUG=True or ENVIRONMENT=development.
+_is_debug = bool(getattr(settings, "DEBUG", False)) or settings.ENVIRONMENT == "development"
 app = FastAPI(
     title=settings.PROJECT_NAME,
     openapi_url=f"{settings.API_V1_STR}/openapi.json" if _is_debug else None,

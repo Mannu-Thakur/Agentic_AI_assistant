@@ -232,10 +232,10 @@ async def search_exa(query: str, api_key: str, max_results: int = 8) -> List[Sea
         from exa_py import Exa
         def _sync_search():
             client = Exa(api_key=api_key)
-            response = client.search_and_contents(
+            response = client.search(
                 query,
                 num_results=max_results,
-                text={"max_characters": 500},
+                contents={"text": {"max_characters": 500}},
             )
             results = []
             for r in response.results:

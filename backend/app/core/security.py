@@ -186,11 +186,32 @@ async def unblacklist_token(token: str) -> None:
     _in_memory_blacklist.pop(token, None)
 
 def generate_state_token() -> str:
-    """Generates a secure state parameter for OAuth flow."""
-    return secrets.token_urlsafe(32)
+    """
+    Generates a self-verifying OAuth state token encoded as a signed JWT.
+
+    WHY: On Render free tier the backend cold-starts on every request after a
+    sleep period.  Any in-memory or ephemeral-filesystem state is wiped on each
+    cold start, so a plain random token stored in Redis / memory / a file is
+    lost between the two legs of the OAuth dance (initiation → callback).
+
+    Solution: embed the expiry directly inside the token and sign it with
+    SECRET_KEY.  verify_oauth_state() checks the signature and expiry without
+    any external store — this survives cold restarts, Redis outages, and
+    multi-instance deployments.
+    """
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(minutes=10)  # 10-min window — enough for any OAuth consent flow
+    payload = {
+        "sub": secrets.token_urlsafe(16),  # random nonce so each token is unique
+        "type": "oauth_state",
+        "exp": expire,
+        "iss": settings.JWT_ISSUER,
+    }
+    return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
 
 # In-memory and file-backed fallback for OAuth state when Redis is unavailable
-# Maps state token -> expiry datetime
+# (kept for backward-compat with any plain-token states still in flight)
 _oauth_state_store: dict = {}
 _OAUTH_STATE_FILE = Path(__file__).resolve().parent.parent.parent / ".oauth_states_cache.json"
 
@@ -215,7 +236,15 @@ def _save_persistent_oauth_states(states: dict) -> None:
 
 
 async def store_oauth_state(state: str, ttl: int = 600) -> None:
-    """Stores generated OAuth state in Redis (with in-memory & file-backed fallback when Redis is down)."""
+    """
+    For JWT-based state tokens this is a no-op — the token is self-contained.
+    Kept for Redis/file fallback for any legacy plain-token states still in flight.
+    """
+    # If the state looks like a JWT (contains two dots), it is self-verifying —
+    # nothing to store externally.
+    if state.count(".") == 2:
+        return
+
     now = datetime.now(timezone.utc)
     expiry_dt = now + timedelta(seconds=ttl)
     _oauth_state_store[state] = expiry_dt
@@ -235,17 +264,47 @@ async def store_oauth_state(state: str, ttl: int = 600) -> None:
         if r:
             await r.set(f"oauth_state:{state}", "1", ex=ttl)
     except Exception:
-        pass  # Memory + file store is the fallback
+        pass
 
 
 async def verify_oauth_state(state: str) -> bool:
-    """Verifies and consumes the stored OAuth state parameter (Redis with in-memory & persistent fallback)."""
+    """
+    Verifies an OAuth state parameter.
+
+    JWT states: verified by signature + expiry — no external store needed.
+    Plain-token states (legacy): verified via Redis → memory → file fallback.
+    """
     if not state or not isinstance(state, str):
         return False
+
+    # ── JWT self-verifying state (new path) ──────────────────────────────────
+    if state.count(".") == 2:
+        try:
+            payload = jwt.decode(
+                state,
+                settings.SECRET_KEY,
+                algorithms=[settings.ALGORITHM],
+                issuer=settings.JWT_ISSUER,
+                options={"verify_aud": False},  # no audience on state tokens
+            )
+            if payload.get("type") != "oauth_state":
+                return False
+            # Best-effort single-use enforcement via Redis/memory when available;
+            # survives cold starts when the store has no prior record of this nonce.
+            jti = payload.get("sub")
+            if jti:
+                marker = f"oauth_state_used:{jti}"
+                if await is_token_blacklisted(marker):
+                    return False
+                await blacklist_token(marker, 600)
+            return True  # signature valid + not expired + not replayed
+        except JWTError:
+            return False
+
+    # ── Legacy plain-token fallback ──────────────────────────────────────────
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
 
-    # Purge expired states from memory store
     expired = [k for k, v in _oauth_state_store.items() if v <= now]
     for k in expired:
         _oauth_state_store.pop(k, None)
@@ -257,7 +316,7 @@ async def verify_oauth_state(state: str) -> bool:
             val = await r.get(f"oauth_state:{state}")
             if val is not None:
                 await r.delete(f"oauth_state:{state}")
-                _oauth_state_store.pop(state, None)  # also clean memory
+                _oauth_state_store.pop(state, None)
                 try:
                     p_states = _load_persistent_oauth_states()
                     if state in p_states:
@@ -269,7 +328,6 @@ async def verify_oauth_state(state: str) -> bool:
     except Exception:
         pass
 
-    # Check in-memory store
     if state in _oauth_state_store and _oauth_state_store[state] > now:
         del _oauth_state_store[state]
         try:
@@ -281,7 +339,6 @@ async def verify_oauth_state(state: str) -> bool:
             pass
         return True
 
-    # Fallback: check file-backed store (survives worker reload without Redis)
     try:
         p_states = _load_persistent_oauth_states()
         if state in p_states and p_states[state] > now_iso:
@@ -530,10 +587,6 @@ async def check_reset_rate_limit(email: str, max_requests: int = 3, window_secon
     # In-memory fallback: store list of request timestamps
     timestamps = _reset_rate_limit_store.get(email, [])
     cutoff = now - timedelta(seconds=window_seconds)
-    timestamps = [t for t in timestamps if t > cutoff]
-    if len(timestamps) >= max_requests:
-        _reset_rate_limit_store[email] = timestamps
-        return False
     timestamps = [t for t in timestamps if t > cutoff]
     if len(timestamps) >= max_requests:
         _reset_rate_limit_store[email] = timestamps

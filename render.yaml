@@ -80,6 +80,11 @@ services:
       # Never let the public web process inspect its deployment checkout.
       - key: ENABLE_GIT_INTEGRATION
         value: "false"
+      # Cross-origin cookie fix: backend (Render) and frontend (Vercel) are on
+      # different domains, so SameSite must be "none" (requires Secure=true which
+      # is already enforced by the backend for HTTPS requests in production).
+      - key: COOKIE_SAMESITE
+        value: "none"
       - key: GOOGLE_CLIENT_ID
         sync: false
       - key: GOOGLE_CLIENT_SECRET

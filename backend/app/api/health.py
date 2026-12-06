@@ -25,13 +25,10 @@ _TIMEOUT = 5.0  # seconds per provider check
 
 
 async def _check_gemini(api_key: str) -> dict:
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models"
-        f"?key={api_key}&pageSize=1"
-    )
+    url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            r = await client.get(url)
+            r = await client.get(url, headers={"x-goog-api-key": api_key})
         ok = r.status_code == 200
         return {"status": "healthy" if ok else "degraded", "latency_ms": None, "http_status": r.status_code}
     except Exception as e:

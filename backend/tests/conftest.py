@@ -38,8 +38,6 @@ run_schema_migrations()
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
-import sys
-
 @pytest.fixture(scope="session")
 def event_loop():
     # Windows Python 3.11+ defaults to ProactorEventLoop (IOCP), which leaves
@@ -91,15 +89,12 @@ def anyio_backend():
         return ("asyncio", {"loop_factory": asyncio.SelectorEventLoop})
     return "asyncio"
 
-@pytest.fixture(scope="session")
-def event_loop_policy():
-    """Override pytest-asyncio's built-in policy fixture to force SelectorEventLoop
-    on Windows. pytest-asyncio 1.4 uses this fixture to create ALL per-test runners;
-    returning WindowsSelectorEventLoopPolicy here guarantees no ProactorEventLoop
-    (IOCP) is ever created, eliminating the 30 s GetQueuedCompletionStatus hang."""
+def pytest_asyncio_loop_factories(config):
+    """Force SelectorEventLoop on Windows for pytest-asyncio 1.4+ without the
+    deprecated event_loop_policy fixture override, eliminating the 30s IOCP hang."""
     if sys.platform == "win32":
-        return asyncio.WindowsSelectorEventLoopPolicy()
-    return asyncio.DefaultEventLoopPolicy()
+        return {"selector": asyncio.SelectorEventLoop}
+    return {"asyncio": asyncio.new_event_loop}
 
 @pytest.fixture(autouse=True)
 def reset_dependency_overrides():

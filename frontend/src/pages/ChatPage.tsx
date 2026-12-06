@@ -4,8 +4,6 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { useChatStore, getChatTimestamp } from '../store/chatStore';
 import { useUIStore } from '../store/uiStore';
 import { useAuthStore } from '../store/authStore';
@@ -327,13 +325,51 @@ function parseUserMessageFiles(content: string, messageAttachedFiles?: Array<{ n
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Markdown code block
+//  Markdown code block (lazy-loads syntax highlighter chunk)
 // ─────────────────────────────────────────────────────────────
+type HighlighterBundle = {
+  SyntaxHighlighter: React.ComponentType<any>;
+  oneDark: Record<string, React.CSSProperties>;
+};
+let cachedHighlighter: HighlighterBundle | null = null;
+let highlighterPromise: Promise<HighlighterBundle> | null = null;
+
+function loadSyntaxHighlighter(): Promise<HighlighterBundle> {
+  if (cachedHighlighter) return Promise.resolve(cachedHighlighter);
+  if (!highlighterPromise) {
+    highlighterPromise = Promise.all([
+      import('react-syntax-highlighter/dist/esm/prism'),
+      import('react-syntax-highlighter/dist/esm/styles/prism'),
+    ]).then(([prismMod, prismStyles]) => {
+      cachedHighlighter = {
+        SyntaxHighlighter: prismMod.default,
+        oneDark: prismStyles.oneDark,
+      };
+      return cachedHighlighter;
+    });
+  }
+  return highlighterPromise;
+}
+
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const [highlighter, setHighlighter] = useState<HighlighterBundle | null>(cachedHighlighter);
   const lineCount = useMemo(() => code.split('\n').length, [code]);
   const isLong = lineCount > 18;
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (highlighter) return;
+    let active = true;
+    loadSyntaxHighlighter()
+      .then((bundle) => {
+        if (active) setHighlighter(bundle);
+      })
+      .catch(() => {
+        // Fallback plain <pre><code> stays rendered if chunk load fails
+      });
+    return () => { active = false; };
+  }, [highlighter]);
 
   const isCollapsed = userToggled !== null ? userToggled : isLong;
 
@@ -367,17 +403,23 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           </button>
         </div>
       </div>
-      <SyntaxHighlighter
-        style={oneDark}
-        language={language || 'text'}
-        PreTag="pre"
-        showLineNumbers={lineCount > 4}
-        wrapLongLines={false}
-        customStyle={{ margin: 0, padding: '1rem', borderRadius: 0, fontSize: '0.85rem', background: '#1e1e1e' }}
-        codeTagProps={{ style: { fontFamily: "'JetBrains Mono', Consolas, monospace", color: '#ffffff' } }}
-      >
-        {code}
-      </SyntaxHighlighter>
+      {highlighter ? (
+        <highlighter.SyntaxHighlighter
+          style={highlighter.oneDark}
+          language={language || 'text'}
+          PreTag="pre"
+          showLineNumbers={lineCount > 4}
+          wrapLongLines={false}
+          customStyle={{ margin: 0, padding: '1rem', borderRadius: 0, fontSize: '0.85rem', background: '#1e1e1e' }}
+          codeTagProps={{ style: { fontFamily: "'JetBrains Mono', Consolas, monospace", color: '#ffffff' } }}
+        >
+          {code}
+        </highlighter.SyntaxHighlighter>
+      ) : (
+        <pre style={{ margin: 0, padding: '1rem', fontSize: '0.85rem', background: '#1e1e1e', overflowX: 'auto' }}>
+          <code style={{ fontFamily: "'JetBrains Mono', Consolas, monospace", color: '#ffffff' }}>{code}</code>
+        </pre>
+      )}
       {isLong && (
         <button
           type="button"
@@ -968,15 +1010,8 @@ function SleekErrorCard({
 
 function resolveProvider(modelId: string): string {
   const m = modelId.toLowerCase();
-  if (m.startsWith('openrouter/')) return 'openrouter';
-  if (m.includes('gemini') || m.includes('google')) return 'google';
-  if (m.includes('gpt') || m.includes('o1-')) return 'openai';
-  if (m.includes('claude')) return 'anthropic';
-  if (m.includes('deepseek')) return m.includes('distill') || m.includes('llama') ? 'groq' : 'deepseek';
-  if (m.includes('llama') || m.includes('mixtral') || m.includes('groq')) return 'groq';
-  if (m.includes('glm')) return 'glm';
-  if (m.includes('qwen')) return 'alibaba';
-  return 'google';
+  if (m.includes('deepseek') && !m.includes('distill') && !m.includes('llama')) return 'deepseek';
+  return ProviderKeyManager.resolveProvider(modelId);
 }
 
 function formatShortTitle(text: string): string {
@@ -4260,7 +4295,7 @@ export default function ChatPage() {
                             const m = actualModelUsed.toLowerCase();
                             if (m.startsWith('openrouter/') || m === 'openrouter') return 'OpenRouter';
                             if (m.includes('gemini') || m.includes('google')) return 'Google Gemini';
-                            if (m.includes('llama') || m.includes('mixtral') || m.includes('groq')) return 'Groq';
+                            if (m.includes('llama') || m.includes('mixtral') || m.includes('gpt-oss') || m.includes('groq')) return 'Groq';
                             if (m.includes('gpt') || m.includes('o1-') || m.includes('o3-') || m.includes('o4-')) return 'OpenAI';
                             if (m.includes('claude')) return 'Anthropic';
                             if (m.includes('deepseek')) return 'DeepSeek';

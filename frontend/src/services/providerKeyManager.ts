@@ -196,10 +196,10 @@ class ProviderKeyManagerClass {
     const m = modelId.toLowerCase().trim();
     if (m.startsWith('openrouter/')) return 'openrouter';
     if (m.includes('gemini') || m.includes('google')) return 'google';
-    if (m.includes('gpt') || m.includes('o1-')) return 'openai';
+    if (m.includes('llama') || m.includes('mixtral') || m.includes('gpt-oss') || m.includes('groq')) return 'groq';
+    if (m.includes('gpt') || m.includes('o1-') || m.includes('o3-') || m.includes('o4-')) return 'openai';
     if (m.includes('claude')) return 'anthropic';
     if (m.includes('deepseek')) return 'deepseek';
-    if (m.includes('llama') || m.includes('mixtral')) return 'groq';
     if (m.includes('glm')) return 'glm';
     if (m.includes('qwen')) return 'alibaba';
     // Search providers
