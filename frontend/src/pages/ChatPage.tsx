@@ -527,6 +527,35 @@ function MermaidBlock({ code }: { code: string }) {
 }
 
 // ─────────────────────────────────────────────────────────────
+//  Authenticated Artifact Download Helper
+// ─────────────────────────────────────────────────────────────
+async function downloadAuthenticatedArtifact(rawHref: string, fallbackFilename?: string): Promise<void> {
+  const match = rawHref.match(/\/artifacts\/([^/?#]+)\/download/i);
+  if (!match) return;
+  const artifactId = match[1];
+  const token = useAuthStore.getState().token;
+  const response = await fetch(`${BASE_URL}/artifacts/${artifactId}/download`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    throw new Error(`Download failed (HTTP ${response.status})`);
+  }
+  const cd = response.headers.get('content-disposition') || '';
+  const fnMatch = cd.match(/filename="?([^";]+)"?/i);
+  const filename = fnMatch?.[1] || fallbackFilename || `artifact_${artifactId}`;
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ─────────────────────────────────────────────────────────────
 //  Base Markdown renderer — full component override
 // ─────────────────────────────────────────────────────────────
 function MarkdownContent({ content, isStreaming }: { content: string; isStreaming?: boolean }) {
@@ -577,8 +606,34 @@ function MarkdownContent({ content, isStreaming }: { content: string; isStreamin
     hr() { return <hr />; },
     // Blockquote
     blockquote({ children }: any) { return <blockquote>{children}</blockquote>; },
-    // Links — open in new tab with external link indicator
+    // Links — intercept backend artifact downloads with auth headers, open external links in new tab
     a({ href, children }: any) {
+      const artifactMatch = typeof href === 'string'
+        ? href.match(/\/artifacts\/([^/?#]+)\/download/i)
+        : null;
+      if (artifactMatch) {
+        const resolvedHref = `${BASE_URL}/artifacts/${artifactMatch[1]}/download`;
+        const linkLabel = typeof children === 'string'
+          ? children
+          : Array.isArray(children)
+            ? children.map((c) => (typeof c === 'string' ? c : '')).join('').trim()
+            : undefined;
+        return (
+          <a
+            href={resolvedHref}
+            onClick={(e) => {
+              e.preventDefault();
+              downloadAuthenticatedArtifact(resolvedHref, linkLabel).catch((err) => {
+                alert(err?.message || 'Failed to download generated file');
+              });
+            }}
+            className="prose-chat-link"
+          >
+            {children}
+            <Download className="prose-chat-link-icon" aria-hidden />
+          </a>
+        );
+      }
       const isExternal = href?.startsWith('http');
       return (
         <a
@@ -4820,7 +4875,33 @@ function ChatFilesModal({ onClose, documents, onRefresh, token, chatId, onSucces
   const [uploadProgress, setUploadProgress] = useState('');
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [artifacts, setArtifacts] = useState<any[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const fetchArtifacts = useCallback(async () => {
+    try {
+      const endpoint = chatId ? `/artifacts/session/${chatId}` : '/artifacts';
+      const res = await apiRequest<{ artifacts?: any[] }>(endpoint);
+      setArtifacts(Array.isArray(res?.artifacts) ? res.artifacts : []);
+    } catch {
+      setArtifacts([]);
+    }
+  }, [chatId]);
+
+  useEffect(() => {
+    fetchArtifacts();
+  }, [fetchArtifacts, documents]);
+
+  const handleDeleteArtifact = async (artId: string, filename: string) => {
+    if (!confirm(`Delete "${filename}"? This cannot be undone.`)) return;
+    try {
+      await apiRequest(`/artifacts/${artId}`, { method: 'DELETE' });
+      await fetchArtifacts();
+      onSuccess?.(`"${filename}" deleted`);
+    } catch (err: any) {
+      onError?.(err.message || 'Failed to delete generated file');
+    }
+  };
 
   const formatBytes = (bytes: number) => {
     if (bytes === 0) return '0 Bytes';
@@ -4922,7 +5003,7 @@ function ChatFilesModal({ onClose, documents, onRefresh, token, chatId, onSucces
                 {chatId ? 'Files in This Chat' : 'Workspace Files'}
               </h3>
               <p className="text-[10px] text-foreground-3">
-                {documents.length} file{documents.length !== 1 ? 's' : ''} {chatId ? 'in this chat' : 'total'}
+                {documents.length + artifacts.length} file{(documents.length + artifacts.length) !== 1 ? 's' : ''} {chatId ? 'in this chat' : 'total'}
               </p>
             </div>
           </div>
@@ -4973,13 +5054,55 @@ function ChatFilesModal({ onClose, documents, onRefresh, token, chatId, onSucces
 
         {/* Scrollable File List */}
         <div className="flex-1 overflow-y-auto px-6 py-4 space-y-2">
-          {documents.length === 0 ? (
+          {documents.length === 0 && artifacts.length === 0 ? (
             <div className="py-12 text-center text-foreground-3 text-xs italic flex flex-col items-center gap-2">
               <Files className="w-8 h-8 text-foreground-3/55" />
-              <span>No files uploaded to this workspace yet.</span>
+              <span>No files uploaded or generated in this workspace yet.</span>
             </div>
           ) : (
-            documents.map((doc) => (
+            <>
+              {artifacts.map((art) => (
+                <div key={`art-${art.id}`} className="flex items-center justify-between p-3 rounded-xl border border-border bg-surface-2/50 hover:bg-surface-2 hover:border-accent/20 transition-all duration-150">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-purple-500/10 flex items-center justify-center text-purple-400 flex-shrink-0">
+                      <FileText className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-foreground truncate max-w-[280px] sm:max-w-[360px]" title={art.filename}>
+                        {art.filename}
+                      </p>
+                      <div className="flex items-center gap-2 mt-0.5">
+                        <span className="text-[9px] text-foreground-3">{formatBytes(art.size_bytes || 0)}</span>
+                        <span className="w-1 h-1 rounded-full bg-border" />
+                        <span className="px-1.5 py-0.5 rounded-full text-[8px] font-bold uppercase tracking-wider bg-purple-500/10 text-purple-300 border border-purple-500/20">
+                          {art.type || 'generated'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 flex-shrink-0">
+                    <Tooltip content="Download file" side="top">
+                      <button
+                        onClick={() => downloadAuthenticatedArtifact(`/api/v1/artifacts/${art.id}/download`, art.filename).catch((err) => onError?.(err.message || 'Download failed'))}
+                        className="p-1.5 rounded-lg text-foreground-3 hover:text-foreground hover:bg-surface-3 transition-all"
+                        aria-label="Download generated file"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                    </Tooltip>
+                    <Tooltip content="Delete file" side="top">
+                      <button
+                        onClick={() => handleDeleteArtifact(art.id, art.filename)}
+                        className="p-1.5 rounded-lg text-foreground-3 hover:text-red-400 hover:bg-red-500/10 transition-all"
+                        aria-label="Delete generated file"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </Tooltip>
+                  </div>
+                </div>
+              ))}
+              {documents.map((doc) => (
               <div key={doc.id} className="flex items-center justify-between p-3 rounded-xl border border-border bg-surface-2/50 hover:bg-surface-2 hover:border-accent/20 transition-all duration-150">
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center text-accent flex-shrink-0">
@@ -5018,7 +5141,8 @@ function ChatFilesModal({ onClose, documents, onRefresh, token, chatId, onSucces
                   </Tooltip>
                 </div>
               </div>
-            ))
+              ))}
+            </>
           )}
         </div>
       </div>

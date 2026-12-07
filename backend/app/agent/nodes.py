@@ -1514,6 +1514,73 @@ async def _rewrite_with_conversation_context(
     return rewritten
 
 
+_NULLISH_JUDGE_STRINGS = {"null", "none", "n/a", "na", "unknown", "nil", "undefined", ""}
+
+
+def _clean_judge_optional_str(value: Any) -> Optional[str]:
+    """Return None when an LLM JSON field is nullish or a literal 'null'/'none' string."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.lower() in _NULLISH_JUDGE_STRINGS:
+        return None
+    return text
+
+
+def _merge_web_search_tool_results(
+    *,
+    state: AgentState,
+    tool_output: str,
+    query: str,
+    existing_sources: List[Dict[str, Any]],
+    existing_web_status: Dict[str, Any],
+) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Parse structured [i] Title / URL blocks from tavily_search tool output into state."""
+    import re as _re_ws
+
+    sources = [dict(s) for s in (existing_sources or []) if isinstance(s, dict)]
+    seen_urls = {s.get("url") for s in sources if s.get("url")}
+    queries = list(existing_web_status.get("queries") or []) if isinstance(existing_web_status, dict) else []
+    q_clean = (query or "").strip()
+    if q_clean and q_clean not in queries:
+        queries.append(q_clean)
+
+    pattern = _re_ws.compile(
+        r"\[(\d+)\]\s+([^\r\n]+)\r?\nURL:\s*(\S+)(?:\r?\nSummary:\s*([^\r\n]+))?",
+    )
+    next_idx = len(sources) + 1
+    for m in pattern.finditer(tool_output or ""):
+        title = m.group(2).strip()
+        url = m.group(3).strip()
+        snippet = (m.group(4) or "").strip()
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        sources.append({
+            "index": next_idx,
+            "filename": f"[Web] {title}" if title else f"[Web] {url}",
+            "content": snippet,
+            "url": url,
+            "source": "web_search",
+            "is_web": True,
+            "source_type": "web",
+            "used": True,
+        })
+        next_idx += 1
+
+    web_status = {
+        "executed": True,
+        "reason": f"Executed web search tool for '{(q_clean or 'query')[:50]}'",
+        "results_count": len(sources),
+        "accepted_sources_count": len(sources),
+        "used_in_final_answer": bool(sources),
+        "queries": queries,
+        "sources": sources,
+    }
+    state["web_status"] = web_status
+    return sources, web_status
+
+
 async def classify_intent_node(
     state: AgentState, config: RunnableConfig = None
 ) -> Dict[str, Any]:
@@ -1768,8 +1835,8 @@ async def classify_intent_node(
         if parsed and isinstance(parsed, dict):
             intent                = parsed.get("intent", INTENT_NORMAL_CHAT)
             is_private_doc_query  = bool(parsed.get("is_private_doc_query", False))
-            memory_write_content  = parsed.get("memory_content") or None
-            memory_write_category = parsed.get("memory_category") or None
+            memory_write_content  = _clean_judge_optional_str(parsed.get("memory_content"))
+            memory_write_category = _clean_judge_optional_str(parsed.get("memory_category"))
             lang_from_llm         = parsed.get("detected_language")
             if lang_from_llm and lang_from_llm.lower() not in ("unknown", "none", ""):
                 detected_language = lang_from_llm
@@ -2105,8 +2172,8 @@ async def memory_write_node(
     cfg     = config.get("configurable", {})
     user_id = cfg.get("user_id") or state.get("user_id", "")
 
-    content  = state.get("memory_write_content") or ""
-    category = state.get("memory_write_category") or "fact"
+    content  = _clean_judge_optional_str(state.get("memory_write_content")) or ""
+    category = _clean_judge_optional_str(state.get("memory_write_category")) or "fact"
 
     # ── 1. Persist memory ─────────────────────────────────────────────────────
     if content and user_id:
@@ -4882,6 +4949,9 @@ async def execute_tools_node(
 
     new_messages = []
     pending_approvals = list(state.get("pending_tool_approvals") or [])
+    source_docs = list(state.get("source_documents") or [])
+    web_status = dict(state.get("web_status") or {})
+    gen_mode = state.get("generation_mode")
     for tc in tool_calls:
         name      = tc["name"]
         arguments = tc.get("arguments") if "arguments" in tc else tc.get("args", {})
@@ -4959,6 +5029,18 @@ async def execute_tools_node(
                 logger.error(f"execute_tools_node: retry for '{name}' failed: {_retry_err}")
                 result = f"Tool '{name}' is temporarily unavailable. Please try again."
 
+        if name in ("tavily_search", "web_search") and result:
+            search_q = str((arguments or {}).get("query") or state.get("resolved_query") or "")
+            source_docs, web_status = _merge_web_search_tool_results(
+                state=state,
+                tool_output=str(result),
+                query=search_q,
+                existing_sources=source_docs,
+                existing_web_status=web_status,
+            )
+            if web_status.get("results_count") and not gen_mode:
+                gen_mode = "web_search"
+
         # Use neutral label — never expose internal tool name to the conversation
         new_messages.append(
             HumanMessage(content=f"[Tool Result] {result}")
@@ -4974,13 +5056,18 @@ async def execute_tools_node(
         metadata={"tool_calls": tool_calls}, duration_ms=dur
     )
 
-    return {
+    out_payload = {
         "messages":        messages + new_messages,
         "tool_calls":      [],
         "pending_tool_approvals": pending_approvals,
+        "source_documents": source_docs,
+        "web_status":      web_status,
         "steps":           steps,
         "execution_trace": state.get("execution_trace", []),
     }
+    if gen_mode:
+        out_payload["generation_mode"] = gen_mode
+    return out_payload
 
 
 
@@ -5193,6 +5280,7 @@ async def parallel_tool_execution_node(
             call_context={
                 "api_keys": config.get("configurable", {}).get("api_keys", {}),
                 "user_id": config.get("configurable", {}).get("user_id") or state.get("user_id"),
+                "chat_id": config.get("configurable", {}).get("chat_id") or state.get("chat_id"),
                 "is_admin": bool(config.get("configurable", {}).get("is_admin", False)),
             },
         )
@@ -5210,16 +5298,35 @@ async def parallel_tool_execution_node(
             for r in results
         ]
 
+        task_args_by_id = {t.id: t.args for t in tasks}
+        source_docs = list(state.get("source_documents") or [])
+        web_status = dict(state.get("web_status") or {})
+        for r in results:
+            if r.tool in ("tavily_search", "web_search") and r.status == "success":
+                q_arg = str((task_args_by_id.get(r.id) or {}).get("query") or state.get("resolved_query") or "")
+                source_docs, web_status = _merge_web_search_tool_results(
+                    state=state,
+                    tool_output=str(r.output or ""),
+                    query=q_arg,
+                    existing_sources=source_docs,
+                    existing_web_status=web_status,
+                )
+
         logger.info(
             f"[ParallelToolExec] Completed {len(results)} task(s). "
             f"Statuses: { {r.id: r.status for r in results} }"
         )
         steps.append("parallel_tool_execution")
-        return {
+        out = {
             "tool_execution_results": serialized,
+            "source_documents":       source_docs,
+            "web_status":             web_status,
             "steps":                  steps,
             "ux_stage":               UX_STAGE_VERIFYING,
         }
+        if web_status.get("executed") and not state.get("generation_mode"):
+            out["generation_mode"] = "web_search"
+        return out
 
     except Exception as exc:
         logger.error(f"[ParallelToolExec] Error: {exc}")
