@@ -84,43 +84,56 @@ function Latency({ ms }: { ms: number | null }) {
 function ProviderRow({ name, stat }: { name: string; stat: ProviderStat }) {
   const cost = estimateCost(name, stat.total_tokens_in, stat.total_tokens_out);
   const totalTokens = stat.total_tokens_in + stat.total_tokens_out;
+  const effectiveStatus =
+    stat.total_calls > 0 && stat.successes === 0
+      ? 'down'
+      : stat.failures > 0 && stat.successes < stat.failures
+        ? 'degraded'
+        : stat.last_health_check?.status;
 
   return (
     <tr className="border-b border-border/40 hover:bg-surface-1 transition-colors">
-      <td className="py-2 px-3">
-        <div className="flex items-center gap-2">
-          <HealthBadge status={stat.last_health_check?.status} />
-          <span className="font-medium text-xs text-foreground capitalize">{name}</span>
+      <td className="py-2 px-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <HealthBadge status={effectiveStatus} />
+          <span className="font-medium text-xs text-foreground capitalize truncate">{name}</span>
+          {stat.rate_limit_hits > 0 && (
+            <span
+              title={`${stat.rate_limit_hits} rate limit / quota hits`}
+              className="text-[9px] px-1 py-0.5 rounded bg-yellow-500/15 text-yellow-400 border border-yellow-500/20 flex-shrink-0"
+            >
+              {stat.rate_limit_hits} RL
+            </span>
+          )}
         </div>
       </td>
-      <td className="py-2 px-3 text-center">
+      <td className="py-2 px-1.5 text-center">
         <span className="font-mono text-xs text-foreground">{stat.total_calls.toLocaleString()}</span>
       </td>
-      <td className="py-2 px-3 text-center">
+      <td className="py-2 px-1.5 text-center">
         <SuccessRate successes={stat.successes} total={stat.total_calls} />
       </td>
-      <td className="py-2 px-3 text-center">
-        <Latency ms={stat.avg_latency_ms} />
+      <td className="py-2 px-1.5 text-center">
+        <div className="flex flex-col items-center leading-tight">
+          <Latency ms={stat.avg_latency_ms} />
+          {stat.p95_latency_ms !== null && (
+            <span className="text-[9px] text-foreground-3 font-mono">
+              p95 {stat.p95_latency_ms < 1000 ? `${stat.p95_latency_ms}ms` : `${(stat.p95_latency_ms / 1000).toFixed(1)}s`}
+            </span>
+          )}
+        </div>
       </td>
-      <td className="py-2 px-3 text-center">
-        <Latency ms={stat.p95_latency_ms} />
-      </td>
-      <td className="py-2 px-3 text-center">
-        <span className="font-mono text-xs text-purple-400">
-          {totalTokens > 0 ? `${(totalTokens / 1000).toFixed(1)}k` : '—'}
-        </span>
-      </td>
-      <td className="py-2 px-3 text-center">
-        <span className="font-mono text-xs text-emerald-400">
-          {cost > 0 ? `$${cost.toFixed(4)}` : '—'}
-        </span>
-      </td>
-      <td className="py-2 px-3 text-center">
-        {stat.rate_limit_hits > 0 && (
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-yellow-500/15 text-yellow-400 border border-yellow-500/20">
-            {stat.rate_limit_hits} RL
+      <td className="py-2 px-1.5 text-right">
+        <div className="flex flex-col items-end leading-tight">
+          <span className="font-mono text-xs text-emerald-400">
+            {cost > 0 ? `$${cost.toFixed(4)}` : '—'}
           </span>
-        )}
+          {totalTokens > 0 && (
+            <span className="text-[9px] font-mono text-purple-400">
+              {(totalTokens / 1000).toFixed(1)}k tok
+            </span>
+          )}
+        </div>
       </td>
     </tr>
   );
@@ -180,7 +193,7 @@ export function CostDashboard() {
 
         {/* Summary pills */}
         {data && (
-          <div className="flex items-center gap-2 ml-1">
+          <div className="flex flex-wrap items-center gap-1.5 ml-1">
             <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-400 border border-blue-500/20">
               {totalCalls.toLocaleString()} calls
             </span>
@@ -229,14 +242,14 @@ export function CostDashboard() {
             </p>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left">
+              <table className="w-full text-left table-auto">
                 <thead>
                   <tr className="border-b border-border/60">
-                    {['Provider', 'Calls', 'Success', 'Avg Lat', 'P95 Lat', 'Tokens', 'Cost', 'Alerts'].map(h => (
-                      <th key={h} className="pb-2 px-3 text-[10px] font-semibold text-foreground-3 uppercase tracking-wide text-center first:text-left">
-                        {h}
-                      </th>
-                    ))}
+                    <th className="pb-2 px-1.5 text-[10px] font-semibold text-foreground-3 uppercase tracking-wide text-left">Provider</th>
+                    <th className="pb-2 px-1.5 text-[10px] font-semibold text-foreground-3 uppercase tracking-wide text-center">Calls</th>
+                    <th className="pb-2 px-1.5 text-[10px] font-semibold text-foreground-3 uppercase tracking-wide text-center">OK</th>
+                    <th className="pb-2 px-1.5 text-[10px] font-semibold text-foreground-3 uppercase tracking-wide text-center">Latency</th>
+                    <th className="pb-2 px-1.5 text-[10px] font-semibold text-foreground-3 uppercase tracking-wide text-right">Cost</th>
                   </tr>
                 </thead>
                 <tbody>

@@ -179,3 +179,40 @@ async def python_sandbox(code: str) -> str:
         logger.error("Isolated sandbox request failed: %s", type(exc).__name__)
         return "Code execution is temporarily unavailable because the isolated sandbox could not be reached. It was not executed."
 
+
+async def generate_document(
+    query: str,
+    doc_type: str = "pptx",
+    api_keys: Optional[dict] = None,
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> str:
+    """
+    Generate a downloadable PowerPoint (.pptx) or Word (.docx) document artifact
+    directly from standard chat or Mission Mode using DocumentAgent.
+    """
+    normalized_type = (doc_type or "pptx").strip().lower()
+    if normalized_type in ("ppt", "powerpoint", "slides", "deck"):
+        normalized_type = "pptx"
+    elif normalized_type in ("doc", "word", "report"):
+        normalized_type = "docx"
+    elif normalized_type not in ("pptx", "docx"):
+        normalized_type = "pptx"
+
+    try:
+        from app.agents.document_agent import DocumentAgent
+        agent = DocumentAgent()
+        res = await agent.run({
+            "query": query,
+            "doc_type": normalized_type,
+            "user_id": user_id or "anon",
+            "session_id": session_id or "chat",
+            "api_keys": api_keys or {},
+        })
+        if res.success and res.content:
+            return res.content
+        return f"Document generation failed: {res.error or 'Unable to build document.'}"
+    except Exception as exc:
+        logger.error("generate_document failed: %s", exc)
+        return f"Document generation failed: {exc}"
+

@@ -59,6 +59,44 @@ def _extract_json(text: str) -> Dict[str, Any]:
     raise ValueError(f"Could not extract valid JSON from LLM response: {text[:200]}")
 
 
+def _build_llm_candidates(api_key: Optional[str], model: Optional[str]):
+    """Build ordered (provider, model_id, api_key) fallback triples."""
+    from app.providers.gemini import GeminiProvider
+    from app.providers.groq import GroqProvider
+    from app.providers.openai_provider import OpenAIProvider
+
+    target_model = model or _DEFAULT_MODEL
+    candidates = []
+
+    if api_key and not str(api_key).startswith("mock_"):
+        k_upper = api_key.upper()
+        if api_key.startswith("gsk_") or "GROQ" in k_upper:
+            candidates.append((GroqProvider(), settings.GROQ_MODEL, api_key))
+        elif api_key.startswith("sk-or-") or "OPENROUTER" in k_upper:
+            from app.providers.openrouter import OpenRouterProvider
+            candidates.append((OpenRouterProvider(), settings.OPENROUTER_MODEL, api_key))
+        elif api_key.startswith("sk-proj") or (api_key.startswith("sk-") and not api_key.startswith("sk-or")):
+            candidates.append((OpenAIProvider(), "gpt-4o-mini", api_key))
+        else:
+            candidates.append((GeminiProvider(), target_model if target_model.startswith("gemini") else settings.GEMINI_MODEL, api_key))
+
+    if settings.GEMINI_API_KEY and not str(settings.GEMINI_API_KEY).startswith("mock_") and (not api_key or "AIzaSy" not in api_key):
+        gemini_model = target_model if target_model.startswith("gemini") else settings.GEMINI_MODEL
+        candidates.append((GeminiProvider(), gemini_model, settings.GEMINI_API_KEY))
+
+    if settings.GROQ_API_KEY and not str(settings.GROQ_API_KEY).startswith("mock_") and (not api_key or not api_key.startswith("gsk_")):
+        candidates.append((GroqProvider(), settings.GROQ_MODEL, settings.GROQ_API_KEY))
+
+    if getattr(settings, "OPENROUTER_API_KEY", None) and not str(settings.OPENROUTER_API_KEY).startswith("mock_"):
+        from app.providers.openrouter import OpenRouterProvider
+        candidates.append((OpenRouterProvider(), settings.OPENROUTER_MODEL, settings.OPENROUTER_API_KEY))
+
+    if settings.OPENAI_API_KEY and not str(settings.OPENAI_API_KEY).startswith("mock_") and (not api_key or not api_key.startswith("sk-proj")):
+        candidates.append((OpenAIProvider(), settings.OPENAI_MODEL or "gpt-4o-mini", settings.OPENAI_API_KEY))
+
+    return candidates
+
+
 async def call_llm_json(
     system: str,
     user: str,
@@ -73,53 +111,12 @@ async def call_llm_json(
     Uses the existing ProviderRegistry — no new API connections.
     Tries providers in priority order until one succeeds.
     """
-    from app.providers.gemini import GeminiProvider
-    from app.providers.groq import GroqProvider
-    from app.providers.openai_provider import OpenAIProvider
-
-    messages = [
-        {"role": "user", "content": user},
-    ]
-
-    target_model = model or _DEFAULT_MODEL
-
-    # Build candidate (provider, model, key) triples in priority order
-    candidates = []
-
-    # Handle explicit user BYOK key if provided
-    if api_key:
-        k_upper = api_key.upper()
-        if api_key.startswith("gsk_") or "GROQ" in k_upper:
-            candidates.append((GroqProvider(), settings.GROQ_MODEL, api_key))
-        elif api_key.startswith("sk-or-") or "OPENROUTER" in k_upper:
-            from app.providers.openrouter import OpenRouterProvider
-            candidates.append((OpenRouterProvider(), settings.OPENROUTER_MODEL, api_key))
-        elif api_key.startswith("sk-proj") or (api_key.startswith("sk-") and not api_key.startswith("sk-or")):
-            candidates.append((OpenAIProvider(), "gpt-4o-mini", api_key))
-        elif api_key.startswith("AIzaSy") or api_key.startswith("AQ.") or "GEMINI" in k_upper or "GOOGLE" in k_upper:
-            candidates.append((GeminiProvider(), target_model if target_model.startswith("gemini") else settings.GEMINI_MODEL, api_key))
-        else:
-            # Generic fallback: try Gemini first with user key
-            candidates.append((GeminiProvider(), target_model if target_model.startswith("gemini") else settings.GEMINI_MODEL, api_key))
-
-    # Environment key fallbacks
-    if settings.GEMINI_API_KEY and (not api_key or "AIzaSy" not in api_key):
-        gemini_model = target_model if target_model.startswith("gemini") else settings.GEMINI_MODEL
-        candidates.append((GeminiProvider(), gemini_model, settings.GEMINI_API_KEY))
-
-    if settings.GROQ_API_KEY and (not api_key or not api_key.startswith("gsk_")):
-        candidates.append((GroqProvider(), settings.GROQ_MODEL, settings.GROQ_API_KEY))
-
-    if getattr(settings, "OPENROUTER_API_KEY", None):
-        from app.providers.openrouter import OpenRouterProvider
-        candidates.append((OpenRouterProvider(), settings.OPENROUTER_MODEL, settings.OPENROUTER_API_KEY))
-
-    if settings.OPENAI_API_KEY and (not api_key or not api_key.startswith("sk-proj")):
-        candidates.append((OpenAIProvider(), "gpt-4o-mini", settings.OPENAI_API_KEY))
+    messages = [{"role": "user", "content": user}]
+    candidates = _build_llm_candidates(api_key, model)
 
     if not candidates:
         raise RuntimeError(
-            "No LLM provider configured. Please add GEMINI_API_KEY or GROQ_API_KEY to your .env"
+            "No LLM provider configured. Please add GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY to your .env"
         )
 
     last_error = None
@@ -154,30 +151,26 @@ async def call_llm_text(
     temperature: float = 0.5,
 ) -> str:
     """
-    Call LLM and return raw text (for explanations, not JSON).
+    Call LLM and return raw text (for explanations, not JSON) with multi-provider fallback.
     """
-    from app.providers.gemini import GeminiProvider
-
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
 
-    gemini_key = api_key or settings.GEMINI_API_KEY
-    target_model = model or _DEFAULT_MODEL
-
-    if gemini_key:
+    for provider, pmodel, pkey in _build_llm_candidates(api_key, model):
         try:
-            provider = GeminiProvider()
             result = await provider.generate(
                 messages=messages,
-                model=target_model if target_model.startswith("gemini") else settings.GEMINI_MODEL,
+                model=pmodel,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                api_key=gemini_key,
+                api_key=pkey,
             )
-            return result.get("text", "")
+            text = (result.get("text") or "").strip()
+            if text:
+                return text
         except Exception as e:
-            logger.warning(f"[ResumeLLM] Text call failed: {e}")
+            logger.warning(f"[ResumeLLM] Text call on {pmodel} failed: {e}")
 
     return ""

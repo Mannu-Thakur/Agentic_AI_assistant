@@ -418,7 +418,6 @@ async def request_lifecycle_middleware(request: Request, call_next):
             window_seconds=60,
         )
     if not allowed:
-        from fastapi.responses import JSONResponse
         logger.warning(json.dumps({
             "event":      "rate_limited",
             "client_ip":  client_ip,
@@ -439,7 +438,18 @@ async def request_lifecycle_middleware(request: Request, call_next):
         )
 
     start = time.perf_counter()
-    response: Response = await call_next(request)
+    try:
+        response: Response = await call_next(request)
+    except Exception as exc:
+        if isinstance(exc, StarletteHTTPException):
+            raise
+        logger.error(
+            f"Unhandled exception on {request.method} {request.url.path}: {exc}\n{traceback.format_exc()}"
+        )
+        response = JSONResponse(
+            status_code=500,
+            content={"detail": "An internal server error occurred. Please try again later."},
+        )
     elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
 
     # Record Prometheus metrics

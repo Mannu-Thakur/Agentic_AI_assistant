@@ -34,10 +34,52 @@ logger = logging.getLogger("api.artifacts")
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 hitl_router = APIRouter(prefix="/hitl", tags=["hitl"])
 
-# ── In-memory HITL request store ─────────────────────────────────────────────
-# In production this would be backed by Redis or DB.
+# ── Hybrid In-Memory + Redis HITL request store ────────────────────────────────
 _hitl_pending: Dict[str, Dict[str, Any]] = {}
 _hitl_events:  Dict[str, asyncio.Event]  = {}
+_HITL_TTL_SECONDS = 600
+
+
+async def _persist_hitl_record(mission_id: str, payload: Dict[str, Any]) -> None:
+    try:
+        from app.core.redis_client import cache_get, cache_set
+        await cache_set(f"hitl:req:{mission_id}", payload, ttl_seconds=_HITL_TTL_SECONDS)
+        uid = payload.get("user_id")
+        if uid:
+            user_key = f"hitl:user:{uid}"
+            ids = await cache_get(user_key) or []
+            if mission_id not in ids:
+                ids.append(mission_id)
+            await cache_set(user_key, ids, ttl_seconds=_HITL_TTL_SECONDS)
+    except Exception:
+        pass
+
+
+async def _load_hitl_record(mission_id: str) -> Optional[Dict[str, Any]]:
+    local = _hitl_pending.get(mission_id)
+    if local is not None:
+        return local
+    try:
+        from app.core.redis_client import cache_get
+        return await cache_get(f"hitl:req:{mission_id}")
+    except Exception:
+        return None
+
+
+async def _delete_hitl_record(mission_id: str, user_id: Optional[str]) -> None:
+    _hitl_pending.pop(mission_id, None)
+    _hitl_events.pop(mission_id, None)
+    try:
+        from app.core.redis_client import cache_delete, cache_get, cache_set
+        await cache_delete(f"hitl:req:{mission_id}")
+        if user_id:
+            user_key = f"hitl:user:{user_id}"
+            ids = await cache_get(user_key) or []
+            if mission_id in ids:
+                ids = [x for x in ids if x != mission_id]
+                await cache_set(user_key, ids, ttl_seconds=_HITL_TTL_SECONDS)
+    except Exception:
+        pass
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -148,9 +190,15 @@ class HITLDecision(BaseModel):
 
 def register_hitl_request(request: HITLRequest) -> asyncio.Event:
     """Register a HITL request and return an Event to await approval."""
-    _hitl_pending[request.mission_id] = request.dict()
+    payload = request.dict()
+    _hitl_pending[request.mission_id] = payload
     event = asyncio.Event()
     _hitl_events[request.mission_id] = event
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_persist_hitl_record(request.mission_id, payload))
+    except RuntimeError:
+        pass
     logger.info(
         f"[HITL] Registered request for mission {request.mission_id} "
         f"action={request.action_type} risk={request.risk_level}"
@@ -160,32 +208,55 @@ def register_hitl_request(request: HITLRequest) -> asyncio.Event:
 
 async def wait_for_hitl_approval(mission_id: str, timeout: float = 300.0) -> bool:
     """
-    Wait for a human to approve/reject the HITL request.
+    Wait for a human to approve/reject the HITL request (in-process or Redis-backed).
     Returns True if approved, False if rejected or timed out.
     """
     event = _hitl_events.get(mission_id)
-    if not event:
+    req = await _load_hitl_record(mission_id)
+    if not event and not req:
         return False
+    user_id = (req or {}).get("user_id")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     try:
-        await asyncio.wait_for(event.wait(), timeout=timeout)
-        req = _hitl_pending.get(mission_id, {})
-        return req.get("_decision") == "approved"
-    except asyncio.TimeoutError:
+        while loop.time() < deadline:
+            cur = await _load_hitl_record(mission_id) or {}
+            if cur.get("_decision") in ("approved", "rejected"):
+                return cur.get("_decision") == "approved"
+            if event is not None:
+                wait_slice = min(1.0, max(0.05, deadline - loop.time()))
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=wait_slice)
+                    cur = await _load_hitl_record(mission_id) or {}
+                    return cur.get("_decision") == "approved"
+                except asyncio.TimeoutError:
+                    continue
+            await asyncio.sleep(min(0.5, max(0.05, deadline - loop.time())))
         logger.warning(f"[HITL] Timeout waiting for approval: mission={mission_id}")
         return False
     finally:
-        _hitl_pending.pop(mission_id, None)
-        _hitl_events.pop(mission_id, None)
+        await _delete_hitl_record(mission_id, user_id)
 
 
 @hitl_router.get("/pending")
 async def list_pending_hitl(current_user=Depends(get_current_user)):
     """List all pending HITL approval requests for this user."""
     user_id = str(current_user.id)
-    pending = [
-        req for req in _hitl_pending.values()
-        if req.get("user_id") == user_id
-    ]
+    merged: Dict[str, Dict[str, Any]] = {
+        mid: req for mid, req in _hitl_pending.items()
+        if req.get("user_id") == user_id and not req.get("_decision")
+    }
+    try:
+        from app.core.redis_client import cache_get
+        ids = await cache_get(f"hitl:user:{user_id}") or []
+        for mid in ids:
+            if mid not in merged:
+                rec = await cache_get(f"hitl:req:{mid}")
+                if rec and rec.get("user_id") == user_id and not rec.get("_decision"):
+                    merged[mid] = rec
+    except Exception:
+        pass
+    pending = list(merged.values())
     return {"pending": pending, "count": len(pending)}
 
 
@@ -196,7 +267,7 @@ async def approve_hitl(
     current_user=Depends(get_current_user),
 ):
     """Approve a pending HITL request — allows the agent to proceed."""
-    req = _hitl_pending.get(mission_id)
+    req = await _load_hitl_record(mission_id)
     if not req:
         raise HTTPException(status_code=404, detail="No pending request for this mission")
     if req.get("user_id") != str(current_user.id):
@@ -204,6 +275,8 @@ async def approve_hitl(
 
     req["_decision"] = "approved"
     req["_reason"]   = decision.reason
+    _hitl_pending[mission_id] = req
+    await _persist_hitl_record(mission_id, req)
     event = _hitl_events.get(mission_id)
     if event:
         event.set()
@@ -219,7 +292,7 @@ async def reject_hitl(
     current_user=Depends(get_current_user),
 ):
     """Reject a pending HITL request — cancels the risky action."""
-    req = _hitl_pending.get(mission_id)
+    req = await _load_hitl_record(mission_id)
     if not req:
         raise HTTPException(status_code=404, detail="No pending request for this mission")
     if req.get("user_id") != str(current_user.id):
@@ -227,6 +300,8 @@ async def reject_hitl(
 
     req["_decision"] = "rejected"
     req["_reason"]   = decision.reason
+    _hitl_pending[mission_id] = req
+    await _persist_hitl_record(mission_id, req)
     event = _hitl_events.get(mission_id)
     if event:
         event.set()

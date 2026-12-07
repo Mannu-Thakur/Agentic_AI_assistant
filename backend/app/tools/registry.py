@@ -2,7 +2,7 @@ import asyncio
 import logging
 import re
 from typing import Dict, Any, List, Optional
-from app.tools.local_tools import tavily_search, python_sandbox, calculate
+from app.tools.local_tools import tavily_search, python_sandbox, calculate, generate_document
 from app.tools.advanced_tools import (
     translate_text,
     summarize_text,
@@ -236,6 +236,18 @@ class ToolRegistry:
                         "chunk_size": {"type": "integer", "description": "Approximate character count per chunk (default 2000)", "default": 2000}
                     },
                     "required": ["text", "question"]
+                }
+            },
+            "generate_document": {
+                "func": generate_document,
+                "description": "Generate a downloadable PowerPoint presentation (.pptx) or Word document (.docx) from a topic, outline, or research summary.",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Topic, slide count, and key content/research to include in the document"},
+                        "doc_type": {"type": "string", "description": "'pptx' for PowerPoint slides or 'docx' for a Word document", "default": "pptx"}
+                    },
+                    "required": ["query"]
                 }
             }
         }
@@ -535,6 +547,7 @@ class ToolRegistry:
         arguments: Dict[str, Any],
         api_keys: Optional[Dict[str, Any]] = None,
         user_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
         is_admin: bool = False,
         approved: bool = False,
         raise_on_error: bool = False,
@@ -588,12 +601,15 @@ class ToolRegistry:
                                 break
                     result_str = await func(**kwargs)
                 else:
-                    if name in {"translate_text", "summarize_text", "chunk_and_analyze", "search_documents"} and "api_keys" not in kwargs:
+                    if name in {"translate_text", "summarize_text", "chunk_and_analyze", "search_documents", "generate_document"} and "api_keys" not in kwargs:
                         kwargs["api_keys"] = api_keys or {}
                     if name == "search_documents":
                         # Tenant scoping comes from authenticated request context,
                         # never from a model-selected argument.
                         kwargs["user_id"] = user_id
+                    if name == "generate_document":
+                        kwargs["user_id"] = user_id or "anon"
+                        kwargs["session_id"] = chat_id or "chat"
                     result_str = await func(**kwargs)
             except Exception as e:
                 status_label = "error"
@@ -676,7 +692,8 @@ class ToolRegistry:
                         db,
                         None,
                         event_type,
-                        {"tool": name, "arguments": _audit_safe_arguments(arguments), "status": status_label, "error": err_msg, "user_id": user_id}
+                        {"tool": name, "arguments": _audit_safe_arguments(arguments), "status": status_label, "error": err_msg, "user_id": user_id},
+                        commit=True,
                     )
             await asyncio.wait_for(_do_audit(), timeout=5.0)
         except asyncio.TimeoutError:

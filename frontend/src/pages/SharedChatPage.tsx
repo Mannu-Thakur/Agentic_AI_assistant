@@ -138,7 +138,7 @@ export default function SharedChatPage() {
           </div>
           <button
             onClick={() => navigate('/login')}
-            className="px-5 py-2.5 bg-accent hover:bg-accent/80 text-white rounded-xl text-sm font-semibold transition-all"
+            className="px-5 py-2.5 bg-primary hover:opacity-90 text-primary-foreground rounded-xl text-sm font-semibold transition-all shadow-sm"
           >
             Sign in to openChat
           </button>

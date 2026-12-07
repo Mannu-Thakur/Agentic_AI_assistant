@@ -72,10 +72,12 @@ class AgentTask:
         return {
             "id": self.id,
             "agent_name": self.agent_name,
+            "input": self.input,
             "status": self.status,
             "output": self.output,
             "error": self.error,
             "retries": self.retries,
+            "max_retries": self.max_retries,
             "duration_ms": self.duration_ms,
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,

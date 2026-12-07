@@ -1384,18 +1384,13 @@ export default function ChatPage() {
 
 
   // ── Auto-select first available model when no valid model is active ──
-  // Also guards against stale localStorage models that are no longer in the curated list.
+  // Also guards against stale localStorage models that are no longer in the available list.
   useEffect(() => {
-    const curatedIds = new Set(CURATED_MODELS.map((m) => m.id));
-    const isStale = !curatedIds.has(activeModel);
+    if (loadingKeys) return;
+    if (models.length === 0) return;
 
-    if (isStale) {
-      // Snap immediately to a current supported model (or first verified model).
-      if (models.length > 0) {
-        setActiveModel(models[0].id);
-      } else {
-        setActiveModel('gemini-3.8-flash');
-      }
+    if (!models.some((m) => m.id === activeModel)) {
+      setActiveModel(models[0].id);
       return;
     }
 
@@ -3762,9 +3757,10 @@ export default function ChatPage() {
         ) : (
           /* ── CHAT STATE: flex-row so Sources panel is inline ── */
           <div className="flex-1 flex flex-row min-h-0 overflow-hidden">
-            {/* ── Left: messages + floating input ── */}
+            {/* ── Left: messages + docked input ── */}
             <div className="flex-1 flex flex-col min-h-0 relative">
-              <div ref={chatScrollRef} onScroll={handleScroll} className="chat-main-scroll flex-1 overflow-y-auto px-4 sm:px-6 md:px-8 pt-6 pb-36 space-y-6" style={{ scrollBehavior: 'smooth' }}>
+              <div className="relative flex-1 min-h-0 flex flex-col">
+                <div ref={chatScrollRef} onScroll={handleScroll} className="chat-main-scroll flex-1 overflow-y-auto px-4 sm:px-6 md:px-8 pt-6 pb-6 space-y-6" style={{ scrollBehavior: 'smooth' }}>
               <div className="max-w-chat mx-auto space-y-6">
                 {(mission.agentSteps.length > 0 || isMissionActive) && (
                   <PlanDAG
@@ -4142,19 +4138,21 @@ export default function ChatPage() {
                 })}
               </div>
               <div ref={messagesEndRef} />
-            </div>
+              </div>
 
-            {showScrollBtn && (
-              <button onClick={scrollToBottom}
-                className="scroll-btn p-2.5 rounded-full bg-surface border border-border shadow-lg text-foreground-2 hover:text-foreground hover:bg-surface-2 transition-all animate-fade-in"
-                aria-label="Scroll to bottom">
-                <ArrowDown className="w-4.5 h-4.5" />
-              </button>
-            )}
+              {showScrollBtn && (
+                <button onClick={scrollToBottom}
+                  className="scroll-btn p-2.5 rounded-full bg-surface border border-border shadow-lg text-foreground-2 hover:text-foreground hover:bg-surface-2 transition-all animate-fade-in"
+                  style={{ bottom: '16px' }}
+                  aria-label="Scroll to bottom">
+                  <ArrowDown className="w-4.5 h-4.5" />
+                </button>
+              )}
+              </div>
 
-            {/* Input Bar Floating Footer */}
-            <footer className="absolute bottom-0 left-0 right-0 p-4 pointer-events-none bg-gradient-to-t from-background via-background/80 to-transparent">
-              <div className="pointer-events-auto max-w-chat mx-auto space-y-2">
+              {/* Input Bar Docked Footer */}
+              <footer className="flex-shrink-0 px-4 pt-2 pb-4 bg-background border-t border-border/30 z-10">
+                <div className="max-w-chat mx-auto space-y-2">
 
                 {/* ── Mission Mode Banner ── */}
                 <MissionModeBanner
@@ -4213,8 +4211,8 @@ export default function ChatPage() {
       {/* ══════════ DEV HUD TELEMETRY PANEL ══════════ */}
       {developerMode && (
         <aside
-          className="border-l border-border bg-surface flex flex-col flex-shrink-0 animate-slide-right overflow-hidden relative"
-          style={{ width: hudMinimized ? '48px' : `${hudWidth}px` }}
+          className="fixed inset-0 z-50 md:static md:inset-auto md:z-auto w-full md:w-[var(--hud-width)] border-l border-border bg-surface flex flex-col flex-shrink-0 animate-slide-right overflow-hidden"
+          style={{ ['--hud-width' as any]: hudMinimized ? '48px' : `${hudWidth}px` }}
         >
           {/* Drag resize handle */}
           {!hudMinimized && <div className="devhud-resize-handle" onMouseDown={handleMouseDown} />}

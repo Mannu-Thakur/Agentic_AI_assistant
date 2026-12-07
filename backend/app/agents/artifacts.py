@@ -116,6 +116,7 @@ class ArtifactStore:
 
     def __init__(self, base_dir: Optional[Path | str] = None) -> None:
         self._index: Dict[str, Artifact] = {}
+        self._index_mtime_ns: int = 0
         self._lock = asyncio.Lock()
         configured_base = base_dir if base_dir is not None else settings.ARTIFACT_DIR
         self._base = Path(configured_base).expanduser().resolve()
@@ -165,7 +166,9 @@ class ArtifactStore:
         idx_path = self._index_path()
         if idx_path.exists():
             try:
-                data = json.loads(idx_path.read_text())
+                self._index_mtime_ns = idx_path.stat().st_mtime_ns
+                data = json.loads(idx_path.read_text(encoding="utf-8"))
+                loaded: Dict[str, Artifact] = {}
                 for item in data:
                     art = Artifact(**item)
                     self._validate_component(art.user_id, "owner")
@@ -177,10 +180,20 @@ class ArtifactStore:
                     # Do not trust an old/corrupted index path.  An item is
                     # accepted only when it resolves to its expected tenant path.
                     if art.path and Path(art.path).resolve() == expected_path and expected_path.is_file():
-                        self._index[art.id] = art
+                        loaded[art.id] = art
+                self._index = loaded
                 logger.info(f"[ArtifactStore] Loaded {len(self._index)} artifact(s) from index.")
             except Exception as e:
                 logger.warning(f"[ArtifactStore] Could not load index: {e}")
+
+    def _sync_index_from_disk(self) -> None:
+        """Reload index if another worker updated .index.json on disk."""
+        idx_path = self._index_path()
+        try:
+            if idx_path.exists() and idx_path.stat().st_mtime_ns != self._index_mtime_ns:
+                self._load_index()
+        except Exception:
+            pass
 
     async def _save_index(self) -> None:
         """Persist the index to disk (called after mutations)."""
@@ -190,6 +203,7 @@ class ArtifactStore:
             temp_path = index_path.with_suffix(".tmp")
             temp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
             os.replace(temp_path, index_path)
+            self._index_mtime_ns = index_path.stat().st_mtime_ns
         except Exception as e:
             logger.warning(f"[ArtifactStore] Could not save index: {e}")
 
@@ -275,9 +289,11 @@ class ArtifactStore:
     # ── Read ──────────────────────────────────────────────────────────────────
 
     def get(self, artifact_id: str) -> Optional[Artifact]:
+        self._sync_index_from_disk()
         return self._index.get(artifact_id)
 
     def get_path(self, artifact_id: str) -> Optional[Path]:
+        self._sync_index_from_disk()
         art = self._index.get(artifact_id)
         if art and art.path:
             try:
@@ -289,18 +305,21 @@ class ArtifactStore:
         return None
 
     def list_by_session(self, session_id: str) -> List[Artifact]:
+        self._sync_index_from_disk()
         return [
             art for art in self._index.values()
             if art.session_id == session_id
         ]
 
     def list_by_user(self, user_id: str) -> List[Artifact]:
+        self._sync_index_from_disk()
         return [
             art for art in self._index.values()
             if art.user_id == user_id
         ]
 
     def list_by_type(self, artifact_type: str) -> List[Artifact]:
+        self._sync_index_from_disk()
         return [
             art for art in self._index.values()
             if art.type == artifact_type

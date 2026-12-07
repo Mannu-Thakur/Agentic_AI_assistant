@@ -25,7 +25,7 @@ import asyncio
 import logging
 from typing import AsyncGenerator, Dict, Any, List, Optional
 
-from app.providers.base import BaseLLMProvider
+from app.providers.base import BaseLLMProvider, format_openai_tools, parse_429_error_message
 from app.core.config import settings
 
 logger = logging.getLogger("app.providers.openai")
@@ -159,12 +159,15 @@ class OpenAIProvider(BaseLLMProvider):
 
         messages = self._inject_images_into_messages(messages, images)
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model":       clean_model,
             "messages":    messages,
             "temperature": temperature,
             "max_tokens":  max_tokens,
         }
+        formatted_tools = format_openai_tools(tools)
+        if formatted_tools:
+            payload["tools"] = formatted_tools
 
         url     = "https://api.openai.com/v1/chat/completions"
         headers = {
@@ -200,8 +203,7 @@ class OpenAIProvider(BaseLLMProvider):
                 await cb.record_failure("rate_limit", no_trip=True)  # 429 = slow down, not broken provider
                 metrics.record_call_failure(self.provider_name, clean_model, "rate_limit", 429)
                 raise ProviderRateLimitError(
-                    "OpenAI API rate limit exceeded (HTTP 429). "
-                    "Please wait a moment before trying again."
+                    parse_429_error_message(response.text, "OpenAI API")
                 )
 
             elif response.status_code in (400, 404):
@@ -252,9 +254,22 @@ class OpenAIProvider(BaseLLMProvider):
             await cb.record_failure("empty_response")
             raise Exception("OpenAI API returned empty response data.")
 
-        text          = data["choices"][0]["message"]["content"] or ""
+        msg_obj       = data["choices"][0]["message"]
+        text          = msg_obj.get("content") or ""
         input_tokens  = data.get("usage", {}).get("prompt_tokens", 0)
         output_tokens = data.get("usage", {}).get("completion_tokens", 0)
+
+        tool_calls: List[Dict[str, Any]] = []
+        for rtc in (msg_obj.get("tool_calls") or []):
+            if rtc.get("type") == "function" or "function" in rtc:
+                func = rtc.get("function") or {}
+                raw_args = func.get("arguments", "{}")
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                except Exception:
+                    args = {}
+                if func.get("name"):
+                    tool_calls.append({"name": func.get("name"), "arguments": args})
 
         latency_ms = round((time.monotonic() - call_start) * 1000, 1)
         await cb.record_success()
@@ -266,7 +281,7 @@ class OpenAIProvider(BaseLLMProvider):
             "input_tokens":  input_tokens,
             "output_tokens": output_tokens,
             "model":         clean_model,
-            "tool_calls":    [],   # OpenAI tool calls via streaming path; non-streaming not used for tools
+            "tool_calls":    tool_calls,
         }
 
     # ── generate_stream() ─────────────────────────────────────────────────────
@@ -313,13 +328,16 @@ class OpenAIProvider(BaseLLMProvider):
 
         messages = self._inject_images_into_messages(messages, images)
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model":       clean_model,
             "messages":    messages,
             "temperature": temperature,
             "max_tokens":  max_tokens,
             "stream":      True,
         }
+        formatted_tools = format_openai_tools(tools)
+        if formatted_tools:
+            payload["tools"] = formatted_tools
 
         url     = "https://api.openai.com/v1/chat/completions"
         headers = {
@@ -327,11 +345,12 @@ class OpenAIProvider(BaseLLMProvider):
             "Content-Type":  "application/json",
         }
 
-        input_tokens  = len(str(messages)) // 4
-        output_text   = ""
-        start_time    = time.time()
-        max_retries   = 3
-        initial_delay = 1.0
+        input_tokens           = len(str(messages)) // 4
+        output_text            = ""
+        accumulated_tool_calls: Dict[int, Dict[str, str]] = {}
+        start_time             = time.time()
+        max_retries            = 3
+        initial_delay          = 1.0
 
         metrics.record_call_start(self.provider_name, clean_model)
 
@@ -340,10 +359,11 @@ class OpenAIProvider(BaseLLMProvider):
                 async with httpx.AsyncClient(timeout=45.0) as client:
                     async with client.stream("POST", url, json=payload, headers=headers) as response:
                         if response.status_code == 429:
+                            error_body = (await response.aread()).decode("utf-8", errors="ignore")
                             await cb.record_failure("rate_limit", no_trip=True)  # 429 = slow down, not broken provider
                             metrics.record_call_failure(self.provider_name, clean_model, "rate_limit", 429)
                             raise ProviderRateLimitError(
-                                "OpenAI API rate limit exceeded (HTTP 429). Please try again later."
+                                parse_429_error_message(error_body, "OpenAI streaming API")
                             )
 
                         elif response.status_code in (400, 404):
@@ -409,6 +429,15 @@ class OpenAIProvider(BaseLLMProvider):
                                 if chunk_text:
                                     output_text += chunk_text
                                     yield {"event": "chunk", "text": chunk_text}
+                                for tc in (delta.get("tool_calls") or []):
+                                    idx = tc.get("index", 0)
+                                    if idx not in accumulated_tool_calls:
+                                        accumulated_tool_calls[idx] = {"name": "", "arguments": ""}
+                                    func_delta = tc.get("function") or {}
+                                    if "name" in func_delta and func_delta["name"]:
+                                        accumulated_tool_calls[idx]["name"] += func_delta["name"]
+                                    if "arguments" in func_delta and func_delta["arguments"] is not None:
+                                        accumulated_tool_calls[idx]["arguments"] += func_delta["arguments"]
                             except Exception:
                                 continue
 
@@ -425,9 +454,22 @@ class OpenAIProvider(BaseLLMProvider):
                 metrics.record_call_failure(self.provider_name, clean_model, "network")
                 raise Exception(f"OpenAI streaming network error: {exc}") from exc
 
+        tool_calls_out: List[Dict[str, Any]] = []
+        for tc in accumulated_tool_calls.values():
+            if not tc["name"]:
+                continue
+            try:
+                args = json.loads(tc["arguments"]) if tc["arguments"] else {}
+            except Exception:
+                args = {}
+            tool_calls_out.append({"name": tc["name"], "arguments": args})
+
+        if tool_calls_out:
+            yield {"event": "tool_calls", "tool_calls": tool_calls_out}
+
         # ── Record success metrics ────────────────────────────────────────────
         latency_ms = int((time.time() - start_time) * 1000)
-        out_tokens = len(output_text) // 4
+        out_tokens = (len(output_text) // 4) or (len(tool_calls_out) * 5)
         await cb.record_success()
         metrics.record_call_success(self.provider_name, clean_model, latency_ms,
                                     tokens_in=input_tokens, tokens_out=out_tokens)

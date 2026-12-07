@@ -42,7 +42,7 @@ async def list_all_users(
     users = result.scalars().all()
     
     from app.services.audit_service import AuditService
-    await AuditService.log_event(db, admin.id, "admin_action", {"action": "list_all_users"})
+    await AuditService.log_event(db, admin.id, "admin_action", {"action": "list_all_users"}, commit=True)
     
     return users
 
@@ -56,6 +56,6 @@ async def list_all_audit_logs(
     logs = result.scalars().all()
     
     from app.services.audit_service import AuditService
-    await AuditService.log_event(db, admin.id, "admin_action", {"action": "list_all_audit_logs"})
+    await AuditService.log_event(db, admin.id, "admin_action", {"action": "list_all_audit_logs"}, commit=True)
     
     return logs

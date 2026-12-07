@@ -187,11 +187,12 @@ def _initial_pipeline_stage(
     is_private_doc_query: bool,
     has_images: bool,
     is_ambiguous: bool = False,
+    has_pending_memory_write: bool = False,
 ) -> str:
     """Return the exact first graph stage selected after intent classification."""
     if is_ambiguous:
         return "clarification"
-    if intent == INTENT_MEMORY_WRITE:
+    if intent == INTENT_MEMORY_WRITE or has_pending_memory_write:
         return "memory_write"
     if (
         intent in (INTENT_WEB_SEARCH, INTENT_NEWS, INTENT_CURRENT_EVENTS)
@@ -1269,6 +1270,108 @@ async def clarification_node(
     }
 
 
+def _split_memory_fact_and_remainder(query: str) -> Tuple[Optional[str], str]:
+    """Split a leading memory-write instruction from any trailing compound task."""
+    import re as _re
+    mem_m = _re.search(
+        r"\b(remember that|note that|don't forget that|dont forget that|save that|store this|make a note that)\b",
+        query or "",
+        _re.IGNORECASE,
+    )
+    if not mem_m:
+        return None, ""
+    tail = query[mem_m.end():].strip(" :,-")
+    if not tail:
+        return query, ""
+    split_m = _re.search(
+        r"(?:,\s*(?:and\s+)?(?:then\s+|also\s+)?|\s+and\s+(?:also\s+|then\s+)?)(?=(?:calculate|compute|search|find|check|summarize|translate|create|generate|write|run|list|what|who|how)\b)",
+        tail,
+        _re.IGNORECASE,
+    )
+    if split_m:
+        fact = tail[:split_m.start()].strip(" ,.;:-")
+        remainder = tail[split_m.end():].strip(" ,.;:-")
+        if not remainder:
+            # Regex matched before lookahead; keep full remainder right after delimiter
+            delimiter_end = split_m.end()
+            remainder = tail[delimiter_end:].strip()
+        return fact or tail, remainder
+    return tail, ""
+
+
+def _split_compound_sub_questions(query: str) -> List[str]:
+    """Deterministically split compound multi-clause queries without mangling prefixes."""
+    import re as _re
+    q = (query or "").strip()
+    if not q or len(q.split()) < 6:
+        return []
+
+    clauses = _re.split(
+        r"\s*(?:\?\s*(?:and\s+(?:also\s+)?)?|;\s*|,\s*(?:and\s+)?(?:also|then)\s+|\s+and\s+(?:also\s+)?(?=(?:who|what|where|when|why|how|is|are|can|could|search|find|check|calculate|compute|summarize|translate|create|generate|write|run|draft)\b))\s*",
+        q,
+        flags=_re.IGNORECASE,
+    )
+    clauses = [c.strip(" ,.") for c in clauses if c and len(c.strip(" ,.").split()) >= 3]
+    if len(clauses) >= 2:
+        formatted: List[str] = []
+        for idx, c in enumerate(clauses):
+            if q.endswith("?") or idx == 0 and "?" in q or _re.match(r"^(who|what|where|when|why|how|is|are)\b", c, _re.IGNORECASE):
+                formatted.append(c if c.endswith("?") else f"{c}?")
+            else:
+                formatted.append(c)
+        return formatted
+
+    _m_split = _re.match(r"^(.*?)\b(of|in|for)\s+([^?]+?)\s+and\s+([^?]+?)(\??)$", q, _re.IGNORECASE)
+    if _m_split:
+        _prefix, _prep, _e1, _e2, _qmark = (
+            _m_split.group(1).strip(),
+            _m_split.group(2).strip(),
+            _m_split.group(3).strip(),
+            _m_split.group(4).strip(),
+            _m_split.group(5) or "?",
+        )
+        # Only distribute prefix across short noun phrases (never across full clauses)
+        if (
+            len(_e2.split()) <= 4
+            and not _re.match(r"^(who|what|where|when|why|how|is|are|also|search|calculate|check)\b", _e2, _re.IGNORECASE)
+        ):
+            return [
+                f"{_prefix} {_prep} {_e1}{_qmark}",
+                f"{_prefix} {_prep} {_e2}{_qmark}",
+            ]
+    return []
+
+
+def _detect_explicit_capabilities(query: str) -> Dict[str, bool]:
+    """Detect explicit multi-capability tool requirements present in a query."""
+    import re as _re
+    q = (query or "").lower()
+    return {
+        "web": bool(_re.search(
+            r"\b(search (?:the )?web|search online|current (?:usd|weather|price|pm|minister|president|events)|"
+            r"weather in|exchange rate|latest news|breaking news|who won|world cup|final score|"
+            r"weekend trips|developments in|research (?:current|latest|online))\b",
+            q,
+        )),
+        "math": bool(_re.search(
+            r"\b(calculate|compute|square root|%\s*of|evaluate)\b|\d+\s*[\+\-\*\/]\s*\d+",
+            q,
+        )),
+        "code": bool(_re.search(
+            r"\b(run (?:this )?python|execute (?:this |a )?python|python sandbox|run python code|exact output)\b",
+            q,
+        )),
+        "translate": bool(_re.search(r"\btranslate\b.*\b(?:to|into)\b", q)),
+        "summarize": bool(_re.search(r"\b(summarize|summary|tldr|tl;dr|key bullet points)\b", q)),
+        "doc_gen": bool(_re.search(
+            r"\b(powerpoint|pptx|\.pptx|presentation|slide deck|\d+[- ]slides?|word document|docx|\.docx)\b",
+            q,
+        )),
+        "sql": bool(_re.search(r"\b(sql query|execute sql|list tables|database table|select\s+.+\s+from)\b", q)),
+        "pdf": bool(_re.search(r"\b(\.pdf|pdf\b|page\s+\d+)\b", q)),
+    }
+
+
 def _heuristic_fallback_intent(
     query: str,
     images_present: bool = False,
@@ -1278,7 +1381,7 @@ def _heuristic_fallback_intent(
     """
     Zero-dependency deterministic fallback intent classifier invoked when external
     LLM providers fail, time out, or hit HTTP 429 quota exhaustion.
-    Ensures the assistant NEVER loses tool-routing capability during upstream outages.
+    Covers all 20 canonical intents and compound multi-task requests.
     """
     if images_present:
         return INTENT_VISION, False, None, None
@@ -1289,69 +1392,84 @@ def _heuristic_fallback_intent(
 
     import re as _re
 
-    # 1. MEMORY_WRITE
-    mem_m = _re.search(
-        r"\b(remember that|note that|don't forget that|dont forget that|save that|store this|make a note that)\b",
-        q,
-        _re.IGNORECASE,
-    )
-    if mem_m:
-        content = query[mem_m.end():].strip(" :,-")
-        return INTENT_MEMORY_WRITE, False, content or query, "fact"
+    # 1. MEMORY_WRITE (split pure memory vs compound memory + secondary actions)
+    mem_fact, mem_remainder = _split_memory_fact_and_remainder(query)
+    if mem_fact and not mem_remainder:
+        return INTENT_MEMORY_WRITE, False, mem_fact, "fact"
 
-    # 2. DOCUMENT_QA
-    if is_private_doc_query or has_active_docs or _re.search(
-        r"\b(uploaded resume|uploaded pdf|uploaded document|uploaded file|my resume|in my pdf|my uploaded)\b",
-        q,
-        _re.IGNORECASE,
-    ):
-        return INTENT_DOCUMENT_QA, True, None, None
-
-    # 3. CODE_EXECUTION
-    if _re.search(
-        r"\b(run this python|execute (this|a)? python|python sandbox|run python code|execute (a|this)? script|plot y\s*=|using matplotlib|simulate rolling)\b",
-        q,
-        _re.IGNORECASE,
-    ):
-        return INTENT_CODE_EXECUTION, False, None, None
-
-    # 4. MCP_TOOL: Math, Expense, Reminder, Email
-    is_expense = bool(_re.search(
-        r"\b(spent|spend|spending|expense|expenses|kharch|kharcha|kharche|tanka|rupees|rs\b|"
-        r"bought|pizza|burger|groceries|auto fare|uber ride|fast food|coupon|fooding|foodi|"
-        r"food|record|track|add \d+|\d+ spend|mcp|model context protocol)\b",
+    # 2. Private-doc signals
+    priv_signal = bool(is_private_doc_query or has_active_docs or _re.search(
+        r"\b(uploaded resume|uploaded pdf|uploaded document|uploaded file|uploaded research|uploaded book|my resume|in my pdf|my uploaded)\b",
         q,
         _re.IGNORECASE,
     ))
-    is_math = bool(_re.search(
-        r"\b(calculate|what is \d+|evaluate|square root of|\bcompute\b|\bminus \d+|\bplus \d+|\d+\s*[\+\-\*\/%]\s*\d+)\b",
-        q,
-        _re.IGNORECASE,
-    ))
-    is_reminder = bool(_re.search(
-        r"\b(remind me|reminder|calendar alert|set an alert)\b",
-        q,
-        _re.IGNORECASE,
-    ))
-    is_email = bool(_re.search(
-        r"\b(send (an )?email|email to)\b",
-        q,
-        _re.IGNORECASE,
-    ))
+    caps = _detect_explicit_capabilities(query)
 
-    if is_expense or is_math or is_reminder or is_email:
+    # 3. MCP_TOOL (expense capture/tracking, reminder, email) takes priority over dates like '2026'
+    is_expense_action = bool(_re.search(
+        r"\b(spent|spend|spending|rupees|rs\b|bought|pizza|burger|auto fare|uber ride|fast food|coupon|fooding|foodi|"
+        r"add \d+|\d+ spend|record.*expense|track.*expense|fetch .*spent|in my expenses|mcp|model context protocol)\b",
+        q,
+        _re.IGNORECASE,
+    ))
+    is_reminder = bool(_re.search(r"\b(remind me|reminder|calendar alert|set an alert)\b", q, _re.IGNORECASE))
+    is_email = bool(_re.search(r"\b(send (an )?email|email to)\b", q, _re.IGNORECASE))
+    if is_expense_action or is_reminder or is_email:
+        if mem_fact:
+            return INTENT_MULTI_STEP, priv_signal, mem_fact, "fact"
         return INTENT_MCP_TOOL, False, None, None
 
-    # 5. CURRENT_EVENTS & WEB_SEARCH
-    if _re.search(r"\b(current events|current education minister|current minister|current pm|current president)\b", q, _re.IGNORECASE):
-        return INTENT_CURRENT_EVENTS, False, None, None
+    # 4. Explicit compound / multi-step / doc-gen requests
+    active_caps_count = sum(1 for k in ("web", "math", "code", "translate", "summarize", "doc_gen", "sql") if caps[k])
+    if mem_fact and mem_remainder:
+        return INTENT_MULTI_STEP, priv_signal, mem_fact, "fact"
+    if caps["doc_gen"]:
+        return INTENT_COMPLEX, priv_signal, None, None
+    if priv_signal and caps["web"]:
+        return INTENT_COMPLEX, True, None, None
+    if active_caps_count >= 2 or bool(_re.search(r"\bfirst\b.*\bthen\b", q)):
+        return INTENT_MULTI_STEP, priv_signal, None, None
 
-    if _re.search(
-        r"\b(who is|weather in|price of|latest|today'?s|score of|live score|news on|search for|search the web|read (the )?webpage|fetch (the )?webpage|https?:\/\/|forecast in)\b",
+    # 5. Document-specific single intents (PDF_QA, LONG_CONTEXT, DOCUMENT_QA)
+    if caps["pdf"]:
+        return INTENT_PDF_QA, priv_signal or True, None, None
+    if _re.search(r"\b(entire|whole|full)\s+(uploaded\s+)?(book|chapter|document|transcript)\b|\bin order\b", q):
+        return INTENT_LONG_CONTEXT, priv_signal, None, None
+    if priv_signal:
+        return INTENT_DOCUMENT_QA, True, None, None
+
+    # 6. CODE_EXECUTION vs PROGRAMMING
+    if caps["code"] or _re.search(r"\b(execute (a|this)? script|plot y\s*=|using matplotlib|simulate rolling)\b", q):
+        return INTENT_CODE_EXECUTION, False, None, None
+    if _re.search(r"\b(write (?:a )?(?:python|javascript|typescript|java|c\+\+|go|rust) (?:function|class|script|program)|linked list|binary tree|algorithm)\b", q):
+        return INTENT_PROGRAMMING, False, None, None
+
+    # 7. DATABASE / TRANSLATION / FINANCE / SUMMARIZATION / MATH
+    if caps["sql"] or _re.search(r"\bduplicate\s+\w+\s+records\b.*\btable\b", q):
+        return INTENT_DATABASE, False, None, None
+    if caps["translate"]:
+        return INTENT_TRANSLATION, False, None, None
+    if _re.search(r"\b(my expenses|monthly expenses|groceries|budget|portfolio|stock valuation|roi)\b", q):
+        return INTENT_FINANCE, False, None, None
+    if caps["summarize"]:
+        return INTENT_SUMMARIZATION, False, None, None
+    if caps["math"]:
+        return INTENT_MATH, False, None, None
+
+    # 8. NEWS / CURRENT_EVENTS / WEB_SEARCH
+    if _re.search(r"\b(breaking news|latest news|news on|headlines)\b", q):
+        return INTENT_NEWS, False, None, None
+    if _re.search(r"\b(current events|latest developments|climate summit|current education minister|current minister|current pm|current president)\b", q):
+        return INTENT_CURRENT_EVENTS, False, None, None
+    if caps["web"] or _re.search(
+        r"\b(who is|latest|today'?s|score of|live score|news on|search for|search the web|read (the )?webpage|fetch (the )?webpage|https?:\/\/|forecast in)\b",
         q,
-        _re.IGNORECASE,
     ):
         return INTENT_WEB_SEARCH, False, None, None
+
+    # 9. REASONING
+    if _re.search(r"\b(logic riddle|riddle|step by step|paradox|deduce|river with a wolf)\b", q):
+        return INTENT_REASONING, False, None, None
 
     return INTENT_NORMAL_CHAT, False, None, None
 
@@ -1442,14 +1560,15 @@ async def classify_intent_node(
         }
     state["memory_status"] = memory_status
 
-    # Initialize Phase 2 state variables
-    retrieval_retry_count = state.get("retrieval_retry_count", 0)
+    # Initialize Phase 2 state variables (never carry stale per-turn queries across turns
+    # unless resuming an active clarification flow)
+    retrieval_retry_count = 0
     max_retrieval_retries = config.get("configurable", {}).get("max_retrieval_retries", 2)
-    retrieval_confidence  = state.get("retrieval_confidence", 1.0)
+    retrieval_confidence  = 1.0
     is_ambiguous          = state.get("is_ambiguous", False)
-    clarification_question = state.get("clarification_question")
-    original_query        = state.get("original_query")
-    resolved_query        = state.get("resolved_query")
+    clarification_question = state.get("clarification_question") if is_ambiguous else None
+    original_query        = state.get("original_query") if is_ambiguous else None
+    resolved_query        = state.get("resolved_query") if is_ambiguous else None
     # Carry over existing language mode (persists across turns)
     language_mode         = state.get("language_mode")
     detected_language     = state.get("detected_language")
@@ -1764,16 +1883,40 @@ async def classify_intent_node(
             logger.debug(f"[CompoundQuery] detection failed (non-fatal): {_cq_err}")
 
         # Deterministic fallback for compound queries when LLM judge is offline / returns None
-        if not sub_questions and " and " in last_query_clean.lower():
-            import re as _re
-            _m_split = _re.match(r"^(.*?)(?:of|in|for)\s+([^?]+?)\s+and\s+([^?]+?)(\??)$", last_query_clean, _re.IGNORECASE)
-            if _m_split:
-                _prefix, _e1, _e2, _qmark = _m_split.group(1).strip(), _m_split.group(2).strip(), _m_split.group(3).strip(), _m_split.group(4) or "?"
-                _prep = "of" if " of " in last_query_clean.lower() else ("in" if " in " in last_query_clean.lower() else "for")
-                sub_questions = [
-                    f"{_prefix} {_prep} {_e1}{_qmark}",
-                    f"{_prefix} {_prep} {_e2}{_qmark}"
-                ]
+        if not sub_questions:
+            sub_questions = _split_compound_sub_questions(last_query_clean)
+
+    # ── Compound memory & multi-capability reconciliation (works even if LLM judge picked 1 label) ──
+    _mem_fact_split, _mem_remainder_split = _split_memory_fact_and_remainder(last_query_clean)
+    if _mem_fact_split and _mem_remainder_split:
+        memory_write_content = _mem_fact_split
+        memory_write_category = memory_write_category or "fact"
+        if intent == INTENT_MEMORY_WRITE:
+            intent = INTENT_MULTI_STEP
+
+    _explicit_caps = _detect_explicit_capabilities(last_query_clean)
+    _cap_tool_map = {
+        "web": ["tavily_search"],
+        "math": ["calculate"],
+        "code": ["python_sandbox"],
+        "translate": ["translate_text"],
+        "summarize": ["summarize_text"],
+        "doc_gen": ["generate_document"],
+        "sql": ["execute_sql", "list_tables", "describe_table"],
+    }
+    _needed_cap_tools: List[str] = []
+    for _cap_key, _cap_tools in _cap_tool_map.items():
+        if _explicit_caps.get(_cap_key):
+            _needed_cap_tools.extend(_cap_tools)
+    _multi_cap_count = sum(1 for _k in _cap_tool_map if _explicit_caps.get(_k))
+    if _explicit_caps.get("doc_gen") and intent in (INTENT_NORMAL_CHAT, INTENT_DOCUMENT_QA):
+        intent = INTENT_COMPLEX
+    elif (_multi_cap_count >= 2 or (_mem_remainder_split and _needed_cap_tools)) and intent in (
+        INTENT_NORMAL_CHAT, INTENT_MCP_TOOL, INTENT_MATH, INTENT_SUMMARIZATION, INTENT_TRANSLATION, INTENT_DOCUMENT_QA
+    ):
+        intent = INTENT_COMPLEX if is_private_doc_query or _explicit_caps.get("doc_gen") else INTENT_MULTI_STEP
+        if intent == INTENT_COMPLEX and is_private_doc_query:
+            _needed_cap_tools.append("search_documents")
 
     # ── Tool discovery via registry (semantic, no whitelist) ──────────────────
     # For tool-eligible intents, expose ALL registered tools to the semantic router.
@@ -1797,6 +1940,12 @@ async def classify_intent_node(
         allowed_tools = [t for t in INTENT_TOOL_WHITELIST[intent] if t in all_registered or t in registry.local_tools or t in registry.mcp_tools_schemas]
     else:
         allowed_tools = list(all_registered)
+
+    # Ensure compound / multi-capability turns expose every explicitly required tool
+    if intent in (INTENT_COMPLEX, INTENT_MULTI_STEP) and _needed_cap_tools:
+        for _ct in _needed_cap_tools:
+            if (_ct in all_registered or _ct in registry.local_tools) and _ct not in allowed_tools:
+                allowed_tools.append(_ct)
 
     # ── Dynamic MCP tool augmentation ─────────────────────────────────────────
     # Always include ALL currently-registered remote MCP tools for tool-eligible
@@ -1839,6 +1988,7 @@ async def classify_intent_node(
         is_private_doc_query=is_private_doc_query,
         has_images=images_present,
         is_ambiguous=False,
+        has_pending_memory_write=bool(memory_write_content),
     )
     routing_reason = {
         "clarification": "The request needs one clarification before processing.",
@@ -1922,6 +2072,12 @@ async def classify_intent_node(
         "detected_language":     detected_language,
         "language_mode":         language_mode,
         "sub_questions":         sub_questions,
+        "source_documents":      [],
+        "retrieved_documents":   [],
+        "tool_calls":            [],
+        "tool_execution_results": None,
+        "generation_mode":       None,
+        "is_fallback":           False,
         "entity_search_task":    entity_search_task,
         "execution_trace":       state["execution_trace"],
         "semantic_status":       state["semantic_status"],
@@ -1975,6 +2131,22 @@ async def memory_write_node(
     if content:
         state["memory_status"]["write_executed"] = True
         state["memory_status"]["persisted_content"] = content
+
+    # Compound turn (e.g. Memory + Math + Web): persist fact quietly and continue pipeline.
+    if state.get("intent", INTENT_MEMORY_WRITE) != INTENT_MEMORY_WRITE:
+        dur = (time.time() - node_start) * 1000
+        record_node_execution(
+            state, "memory_write", "EXECUTED",
+            f"Persisted compound memory fact: '{content}' and continuing task pipeline",
+            metadata={"category": category, "content": content, "compound": True}, duration_ms=dur
+        )
+        steps.append("memory_write")
+        return {
+            "steps":           steps,
+            "execution_trace": state["execution_trace"],
+            "memory_status":   state["memory_status"],
+            "inconsistencies": state["inconsistencies"],
+        }
 
     # ── 2. Generate short acknowledgement ─────────────────────────────────────
     ack_text = f"Got it! I've noted that: {content}" if content else "Got it! I'll remember that."
@@ -2519,7 +2691,7 @@ async def check_retrieval_node(
     if intent in (
         INTENT_WEB_SEARCH, INTENT_MCP_TOOL, INTENT_MEMORY_WRITE, INTENT_VISION,
         INTENT_CODE_EXECUTION, INTENT_MATH, INTENT_PROGRAMMING, INTENT_TRANSLATION,
-        INTENT_FINANCE
+        INTENT_FINANCE, INTENT_DATABASE,
     ) and not is_private_doc:
         needs_retrieval = False
         reason = f"Intent {intent} does not require vector retrieval"
@@ -3796,6 +3968,29 @@ async def generate_response_node(
         if not tool_schemas and allowed_tools:
             # Fallback to whitelisted tools if semantic router returned empty (e.g. short query or offline embeddings)
             tool_schemas = registry.get_tool_schemas_for_intent(allowed_tools)
+        elif intent in (INTENT_COMPLEX, INTENT_MULTI_STEP):
+            # Ensure explicitly required multi-step / compound capability tools are not filtered out
+            _cap_flags = _detect_explicit_capabilities(last_user_query)
+            _required_cap_names: List[str] = []
+            for _ck, _ctools in (
+                ("web", ["tavily_search"]),
+                ("math", ["calculate"]),
+                ("code", ["python_sandbox"]),
+                ("translate", ["translate_text"]),
+                ("summarize", ["summarize_text"]),
+                ("doc_gen", ["generate_document"]),
+                ("sql", ["execute_sql", "list_tables", "describe_table"]),
+            ):
+                if _cap_flags.get(_ck):
+                    for _tn in _ctools:
+                        if _tn in allowed_tools:
+                            _required_cap_names.append(_tn)
+            if _required_cap_names:
+                existing_names = {t["name"] for t in tool_schemas}
+                for _sch in registry.get_tool_schemas_for_intent(_required_cap_names):
+                    if _sch["name"] not in existing_names:
+                        tool_schemas.append(_sch)
+                        existing_names.add(_sch["name"])
         logger.info(
             f"generate_response_node: tools provided {len(tool_schemas)} for intent={intent}: {[t['name'] for t in tool_schemas]}"
         )
@@ -4534,8 +4729,17 @@ async def generate_response_node(
     # Determine generation mode and authoritative source list.
     # These come from grade_documents_node (or initial empty state for model-knowledge).
     final_source_docs = state.get("source_documents", [])
-    gen_mode = state.get("generation_mode",
-                         "model_knowledge" if not final_source_docs else "normal_rag")
+    _used_tools = "execute_tools" in (state.get("steps") or [])
+    if _is_error_response:
+        provider_used_final = "none"
+        gen_mode = "error_fallback"
+    else:
+        default_gen_mode = (
+            "normal_rag"
+            if final_source_docs
+            else ("tool_assisted" if _used_tools else "model_knowledge")
+        )
+        gen_mode = state.get("generation_mode") or default_gen_mode
 
     # ── Validate & Sanitize citations and response text before returning ──────
     full_response = validate_citations(full_response, final_source_docs)
@@ -4543,9 +4747,10 @@ async def generate_response_node(
 
     # RAG audit: log final generation decision
     chunk_items = [x for x in retrieved_items if x.get("type") == "chunk"]
+    _audit_query = state.get("resolved_query") or _extract_last_user_query(messages)
     _log_rag_audit(
         stage="generate_response",
-        query=(state.get("resolved_query") or ""),
+        query=_audit_query,
         retrieved=chunk_items,
         crag_decision="see grade_documents stage",
         self_rag_decision="see check_retrieval stage",
@@ -4561,13 +4766,22 @@ async def generate_response_node(
         try:
             _actual_latency_ms = round((_wall_time.monotonic() - _llm_start_time) * 1000, 2)
             _telemetry.record_llm(
-                provider=provider_used_final,
-                model=model_used_final,
+                provider="none" if _is_error_response else provider_used_final,
+                model="unavailable" if _is_error_response else model_used_final,
                 latency_ms=_actual_latency_ms,
                 response_text=full_response,
             )
+            if _is_error_response:
+                _telemetry.answer_confidence = 0.0
+                _telemetry.evidence_verdict = "ERROR"
+                _telemetry.reflection_passed = False
         except Exception as _tel_err:
             logger.debug(f"Telemetry record_llm failed (non-fatal): {_tel_err}")
+
+    _did_fallback = (
+        not _is_error_response
+        and (provider_used_final != primary_prov_name or model_used_final != actual_model_id)
+    )
 
     # ── Cost tracker: record per-request estimated cost ───────────────────────
     _routing_tier = "unknown"
@@ -4615,17 +4829,19 @@ async def generate_response_node(
         updated_messages = messages + [ai_msg]
 
     return {
-        "response_text":   full_response,
-        "tool_calls":      tool_calls or state.get("tool_calls", []),
-        "messages":        updated_messages,
-        "steps":           steps,
-        "iteration_count": iteration_count + 1,
-        "source_documents": final_source_docs,   # ← authoritative: only used=True docs
-        "generation_mode":  gen_mode,            # ← "normal_rag" | "model_knowledge" | "crag_rejected"
-        "active_model":     model_used_final,
-        "model_used":       model_used_final,
-        "provider_used":    provider_used_final,
-        "model_tier":       _routing_tier,
+        "response_text":     full_response,
+        "tool_calls":        tool_calls or state.get("tool_calls", []),
+        "messages":          updated_messages,
+        "steps":             steps,
+        "iteration_count":   iteration_count + 1,
+        "source_documents":  final_source_docs,   # ← authoritative: only used=True docs
+        "generation_mode":   gen_mode,            # ← "normal_rag" | "model_knowledge" | "crag_rejected"
+        "active_model":      model_used_final,
+        "model_used":        model_used_final,
+        "provider_used":     provider_used_final,
+        "model_tier":        _routing_tier,
+        "is_fallback":       _did_fallback,
+        "is_error_response": _is_error_response,
     }
 
 
@@ -4717,6 +4933,7 @@ async def execute_tools_node(
             arguments,
             api_keys=req_api_keys,
             user_id=request_user_id,
+            chat_id=request_chat_id,
             is_admin=request_is_admin,
         )
 
@@ -4734,6 +4951,7 @@ async def execute_tools_node(
                     arguments,
                     api_keys=req_api_keys,
                     user_id=request_user_id,
+                    chat_id=request_chat_id,
                     is_admin=request_is_admin,
                 )
                 logger.info(f"execute_tools_node: retry for '{name}' succeeded after re-init.")

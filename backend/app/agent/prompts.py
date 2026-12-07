@@ -18,6 +18,7 @@ INTERNAL_TOOL_NAMES: List[str] = [
     "execute_sql",
     "search_documents",
     "chunk_and_analyze",
+    "generate_document",
 ]
 
 
@@ -60,7 +61,8 @@ INTENT_TOOL_WHITELIST: Dict[str, List[str]] = {
     INTENT_COMPLEX:        [
         "tavily_search", "python_sandbox", "calculate",
         "search_documents", "summarize_text", "translate_text",
-        "execute_sql", "list_tables", "describe_table", "chunk_and_analyze"
+        "execute_sql", "list_tables", "describe_table", "chunk_and_analyze",
+        "generate_document",
     ],
     INTENT_PROGRAMMING:    ["python_sandbox"],
     INTENT_MATH:           ["calculate", "python_sandbox"],
@@ -73,7 +75,10 @@ INTENT_TOOL_WHITELIST: Dict[str, List[str]] = {
     INTENT_TRANSLATION:    ["translate_text"],
     INTENT_REASONING:      ["tavily_search", "python_sandbox", "calculate"],
     INTENT_LONG_CONTEXT:   ["chunk_and_analyze", "summarize_text"],
-    INTENT_MULTI_STEP:     ["tavily_search", "python_sandbox", "calculate"],
+    INTENT_MULTI_STEP:     [
+        "tavily_search", "python_sandbox", "calculate",
+        "summarize_text", "translate_text", "search_documents", "generate_document",
+    ],
 }
 
 

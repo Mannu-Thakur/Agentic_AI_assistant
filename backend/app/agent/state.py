@@ -229,4 +229,8 @@ class AgentState(TypedDict):
     model_used: Optional[str]
     # The provider that served the request (e.g. "google", "groq", "openai")
     provider_used: Optional[str]
+    # True when a fallback provider/model fulfilled the request
+    is_fallback: Optional[bool]
+    # True when all providers failed and a user-facing error fallback was emitted
+    is_error_response: Optional[bool]
 

@@ -71,8 +71,58 @@ class CircuitBreaker:
         self._state: CircuitState              = CircuitState.CLOSED
         self._failure_count: int               = 0
         self._last_failure_time: Optional[float] = None
+        self._last_failure_epoch: Optional[float] = None
         self._half_open_in_flight: int         = 0
         self._lock                             = asyncio.Lock()
+
+    # ── Optional real-Redis cross-worker sync ─────────────────────────────────
+
+    @property
+    def _redis_key(self) -> str:
+        return f"cb:{self.provider_name}"
+
+    async def _pull_redis_state(self) -> None:
+        """Pull newer shared breaker state when real Redis is connected."""
+        try:
+            import json
+            from app.core import redis_client
+            r = getattr(redis_client, "_redis_client", None)
+            if r is None or getattr(redis_client, "_using_fakeredis", False):
+                return
+            raw = await r.get(self._redis_key)
+            if not raw:
+                return
+            data = json.loads(raw)
+            remote_state = CircuitState(data.get("state", "closed"))
+            remote_failures = int(data.get("failure_count", 0) or 0)
+            remote_epoch = data.get("last_failure_epoch")
+            if remote_state != self._state or remote_failures > self._failure_count:
+                self._state = remote_state
+                self._failure_count = remote_failures
+                if isinstance(remote_epoch, (int, float)):
+                    age = max(0.0, time.time() - float(remote_epoch))
+                    self._last_failure_epoch = float(remote_epoch)
+                    self._last_failure_time = time.monotonic() - age
+        except Exception:
+            pass
+
+    async def _push_redis_state(self) -> None:
+        """Persist shared breaker state when real Redis is connected."""
+        try:
+            import json
+            from app.core import redis_client
+            r = getattr(redis_client, "_redis_client", None)
+            if r is None or getattr(redis_client, "_using_fakeredis", False):
+                return
+            payload = {
+                "state": self._state.value,
+                "failure_count": self._failure_count,
+                "last_failure_epoch": self._last_failure_epoch,
+            }
+            ttl = max(int(self.cooldown_seconds * 4), 120)
+            await r.set(self._redis_key, json.dumps(payload), ex=ttl)
+        except Exception:
+            pass
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -88,6 +138,7 @@ class CircuitBreaker:
         Automatically advances OPEN → HALF_OPEN when cooldown elapses.
         """
         async with self._lock:
+            await self._pull_redis_state()
             if self._state == CircuitState.CLOSED:
                 return True
 
@@ -100,6 +151,7 @@ class CircuitBreaker:
                 if elapsed >= self.cooldown_seconds:
                     self._transition(CircuitState.HALF_OPEN, "cooldown_elapsed")
                     self._half_open_in_flight = 0
+                    await self._push_redis_state()
                     return True
                 return False
 
@@ -120,6 +172,8 @@ class CircuitBreaker:
                 self._transition(CircuitState.CLOSED, f"recovery_from_{self._state}")
             self._failure_count       = 0
             self._half_open_in_flight = 0
+            self._last_failure_epoch  = None
+            await self._push_redis_state()
             if prev != CircuitState.CLOSED:
                 logger.info(
                     f"[CircuitBreaker] {self.provider_name}: "
@@ -142,6 +196,7 @@ class CircuitBreaker:
         """
         async with self._lock:
             self._last_failure_time = time.monotonic()
+            self._last_failure_epoch = time.time()
 
             if no_trip:
                 # Log so the caller can see the event, but do not touch _failure_count
@@ -179,6 +234,7 @@ class CircuitBreaker:
                         f"failure #{self._failure_count}/{self.failure_threshold} "
                         f"(error: {error_type})"
                     )
+            await self._push_redis_state()
 
     def get_status(self) -> dict:
         """Return a snapshot of the circuit's current state for diagnostics."""

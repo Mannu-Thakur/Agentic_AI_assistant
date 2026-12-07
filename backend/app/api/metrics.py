@@ -33,7 +33,7 @@ async def provider_metrics_summary(current_user=Depends(get_current_user)):
 async def workspace_usage(current_user=Depends(get_current_user)):
     """Return workspace usage counts: messages, conversations, and documents."""
     try:
-        from app.database import AsyncSessionLocal
+        from app.core.database import AsyncSessionLocal
         from sqlalchemy import text
         async with AsyncSessionLocal() as session:
             conv_result = await session.execute(text("SELECT COUNT(*) FROM chats WHERE user_id = :uid"), {"uid": current_user.id})

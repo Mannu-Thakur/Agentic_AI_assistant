@@ -139,6 +139,9 @@ const ALL_MODELS = [
   // ── Groq production models ────────────────────────────────────────────────
   { id: 'openai/gpt-oss-20b',          label: 'GPT-OSS 20B',            provider: 'Groq',          apiProvider: 'groq',   badge: 'Fast' },
   { id: 'openai/gpt-oss-120b',         label: 'GPT-OSS 120B',           provider: 'Groq',          apiProvider: 'groq',   badge: 'Powerful' },
+
+  // ── OpenAI ────────────────────────────────────────────────────────────────
+  { id: 'gpt-4o-mini',                 label: 'GPT-4o mini',            provider: 'OpenAI',        apiProvider: 'openai', badge: 'Reliable' },
 ];
 
 const MCP_TRANSPORT_OPTIONS: SelectOption[] = [
@@ -986,12 +989,21 @@ function UsageTab() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    apiRequest('/health')
-      .then(() => {
-        setStats({ total_messages: 0, total_conversations: 0, total_documents: 0 });
-        return apiRequest('/metrics/usage').catch(() => null);
+    apiRequest('/metrics/usage')
+      .then((m) => {
+        if (m && !m.error) {
+          setStats(m);
+        } else {
+          return apiRequest('/analytics/overview').then((ov) => {
+            const plat = ov?.platform;
+            setStats(plat ? {
+              total_conversations: plat.total_chats ?? 0,
+              total_messages: plat.total_messages ?? 0,
+              total_documents: plat.total_documents ?? 0,
+            } : (m || { total_messages: 0, total_conversations: 0, total_documents: 0 }));
+          });
+        }
       })
-      .then((m) => { if (m) setStats(m); })
       .catch(() => setStats(null))
       .finally(() => setLoading(false));
   }, []);
@@ -1061,9 +1073,9 @@ function StorageTab({ addToast }: { addToast: (m: string, t?: ToastType) => void
       <SectionCard title="Storage Status">
         <div className="py-3 space-y-2.5">
           {[
-            { label: 'Conversations', desc: 'Chat history stored in SQLite', status: health?.dependencies?.database === 'ready' ? 'ready' : 'checking' },
+            { label: 'Conversations', desc: 'Chat history stored in configured database', status: health?.dependencies?.database === 'ready' ? 'ready' : 'checking' },
             { label: 'Documents (RAG)', desc: 'Embeddings stored in ChromaDB vector database', status: 'local' },
-            { label: 'Semantic Memories', desc: 'User memories stored in SQLite', status: health?.dependencies?.database === 'ready' ? 'ready' : 'checking' },
+            { label: 'Semantic Memories', desc: 'User memories stored in configured database', status: health?.dependencies?.database === 'ready' ? 'ready' : 'checking' },
             { label: 'Cache', desc: 'Redis (if running) or in-memory fallback', status: health?.dependencies?.redis === 'ready' ? 'ready' : 'optional' },
           ].map(({ label, desc, status }) => (
             <div key={label} className="flex items-center justify-between p-3 rounded-xl bg-surface-2 border border-border">
@@ -1469,6 +1481,7 @@ export default function SettingsPage() {
   // Remote MCP Servers state
   const [mcpServers, setMcpServers]               = useState<RemoteMcpServerItem[]>([]);
   const [isLoadingMcp, setIsLoadingMcp]           = useState(false);
+  const [mcpError, setMcpError]                   = useState<string | null>(null);
   const [mcpName, setMcpName]                     = useState('');
   const [mcpUrl, setMcpUrl]                       = useState('');
   const [mcpAuth, setMcpAuth]                     = useState('');
@@ -1477,6 +1490,11 @@ export default function SettingsPage() {
   const [isTestingMcp, setIsTestingMcp]           = useState(false);
   const [isSavingMcp, setIsSavingMcp]             = useState(false);
   const [copiedServerId, setCopiedServerId]       = useState<string | null>(null);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
 
   // Data fetching
   const fetchDocuments = useCallback(async (): Promise<DocumentFile[]> => {
@@ -1501,13 +1519,21 @@ export default function SettingsPage() {
 
   const fetchMcpServers = useCallback(async () => {
     setIsLoadingMcp(true);
+    setMcpError(null);
     try {
-      const data = await apiRequest('/mcp/servers');
-      setMcpServers(data);
-    } catch (err) {
+      const data = await apiRequestWithWakeup<RemoteMcpServerItem[]>('/mcp/servers', { timeoutMs: 20_000 });
+      if (isMountedRef.current) {
+        setMcpServers(Array.isArray(data) ? data : []);
+      }
+    } catch (err: any) {
       console.error('Failed to load MCP servers:', err);
+      if (isMountedRef.current) {
+        setMcpError(err?.message || 'Unable to load remote MCP servers.');
+      }
     } finally {
-      setIsLoadingMcp(false);
+      if (isMountedRef.current) {
+        setIsLoadingMcp(false);
+      }
     }
   }, []);
 
@@ -1713,14 +1739,30 @@ export default function SettingsPage() {
   }, [fetchProviders]);
 
   const verifiedProviderIds = new Set(
-    providers.filter((p) => p.status === 'VERIFIED').map((p) => p.id),
+    providers.filter((p) => p.status === 'VERIFIED' || p.serverConfigured).map((p) => p.id),
   );
 
-  // ── Model list: use ONLY the curated ALL_MODELS list filtered by verified providers.
-  // Never merge raw provider.availableModels — those return 300+ OpenRouter entries
-  // and most of them require paid keys / are unreliable.
-  const readyModels = ALL_MODELS.filter((m) => verifiedProviderIds.has(m.apiProvider));
-  const availableModelsList = ALL_MODELS; // full curated list (shown even if key not yet set)
+  const availableModelsList = useMemo(() => {
+    const knownIds = new Set(ALL_MODELS.map((m) => m.id));
+    const providerLabels: Record<string, string> = {
+      google: 'Google Gemini', openai: 'OpenAI', groq: 'Groq', openrouter: 'OpenRouter',
+    };
+    const serverSpecific = providers.flatMap((p) => {
+      if (!p.serverConfigured) return [];
+      return (p.serverModels || [])
+        .filter((modelId) => modelId && !knownIds.has(modelId))
+        .map((modelId) => ({
+          id: modelId,
+          label: modelId,
+          provider: providerLabels[p.id] || p.id,
+          apiProvider: p.id,
+          badge: 'Workspace',
+        }));
+    });
+    return [...ALL_MODELS, ...serverSpecific];
+  }, [providers]);
+
+  const readyModels = availableModelsList.filter((m) => verifiedProviderIds.has(m.apiProvider));
 
 
   useEffect(() => {
@@ -2047,7 +2089,7 @@ export default function SettingsPage() {
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-0 rounded-2xl border border-border overflow-hidden shadow-2xl bg-surface transition-colors duration-250">
 
           {/* Sidebar */}
-          <aside className="settings-sidebar w-full lg:w-64 flex-shrink-0 flex lg:flex-col gap-0.5 bg-background p-3 border-b lg:border-b-0 lg:border-r border-border overflow-y-auto custom-scrollbar transition-colors duration-250">
+          <aside className="settings-sidebar w-full lg:w-64 flex-shrink-0 flex lg:flex-col gap-0.5 bg-background p-3 border-b lg:border-b-0 lg:border-r border-border overflow-x-auto lg:overflow-x-hidden overflow-y-auto custom-scrollbar transition-colors duration-250">
             {(() => {
               let lastGroup: string | undefined = undefined;
               return TABS.map(({ id, label, icon: Icon, group }) => {
@@ -2056,14 +2098,17 @@ export default function SettingsPage() {
                 const showGroupHeader = !isChat && group && group !== lastGroup;
                 if (showGroupHeader) lastGroup = group;
                 return (
-                  <div key={id} className="w-full">
+                  <div key={id} className="flex-shrink-0 lg:w-full">
                     {showGroupHeader && (
                       <p className="px-3 pt-4 pb-1.5 text-[9px] font-bold uppercase tracking-widest text-foreground-3/60 hidden lg:block select-none">
                         {group}
                       </p>
                     )}
                     <button
+                      type="button"
                       onClick={() => isChat ? navigate('/') : setTab(id as SettingsTab)}
+                      aria-label={label}
+                      title={label}
                       className={`group w-full flex items-center justify-center lg:justify-start gap-2.5 px-3 py-2.5 rounded-lg
                         text-xs font-medium whitespace-nowrap relative overflow-hidden transition-all duration-[180ms]
                         ${isActive
@@ -3028,6 +3073,20 @@ export default function SettingsPage() {
                     <div className="flex items-center justify-center py-12 text-foreground-3 text-xs gap-2">
                       <Loader2 className="w-4 h-4 animate-spin text-primary" />
                       <span>Loading MCP servers...</span>
+                    </div>
+                  ) : mcpError ? (
+                    <div className="text-center py-12 px-4 border border-rose-500/30 rounded-2xl bg-rose-500/5 space-y-3">
+                      <AlertCircle className="w-7 h-7 mx-auto text-rose-400" />
+                      <p className="text-xs font-semibold text-foreground">Failed to load Remote MCP Servers</p>
+                      <p className="text-[11px] text-rose-300 max-w-sm mx-auto">{mcpError}</p>
+                      <button
+                        type="button"
+                        onClick={fetchMcpServers}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface-2 hover:bg-surface-3 border border-border text-xs font-medium text-foreground transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry</span>
+                      </button>
                     </div>
                   ) : mcpServers.length === 0 ? (
                     <div className="text-center py-14 border border-dashed border-border rounded-2xl bg-background text-foreground-3 space-y-2.5">

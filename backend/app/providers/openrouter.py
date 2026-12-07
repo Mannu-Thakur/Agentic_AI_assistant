@@ -31,7 +31,7 @@ import asyncio
 import logging
 from typing import AsyncGenerator, Dict, Any, List, Optional
 
-from app.providers.base import BaseLLMProvider
+from app.providers.base import BaseLLMProvider, format_openai_tools, parse_429_error_message
 from app.core.config import settings
 
 logger = logging.getLogger("app.providers.openrouter")
@@ -190,12 +190,15 @@ class OpenRouterProvider(BaseLLMProvider):
         # Inject images into the last user turn if provided
         messages = self._inject_images_into_messages(messages, images)
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model":       model,
             "messages":    messages,
             "temperature": temperature,
             "max_tokens":  max_tokens,
         }
+        formatted_tools = format_openai_tools(tools)
+        if formatted_tools:
+            payload["tools"] = formatted_tools
 
         url     = "https://openrouter.ai/api/v1/chat/completions"
         headers = {
@@ -233,8 +236,7 @@ class OpenRouterProvider(BaseLLMProvider):
                 await cb.record_failure("rate_limit", no_trip=True)  # 429 = slow down, not broken provider
                 metrics.record_call_failure(self.provider_name, model, "rate_limit", 429)
                 raise ProviderRateLimitError(
-                    "OpenRouter rate limit exceeded (HTTP 429). "
-                    "Please wait a moment or switch to another model."
+                    parse_429_error_message(response.text, "OpenRouter API")
                 )
 
             elif response.status_code in (400, 404):
@@ -360,13 +362,16 @@ class OpenRouterProvider(BaseLLMProvider):
         # Inject images into the last user turn if provided
         messages = self._inject_images_into_messages(messages, images)
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model":       model,
             "messages":    messages,
             "temperature": temperature,
             "max_tokens":  max_tokens,
             "stream":      True,
         }
+        formatted_tools = format_openai_tools(tools)
+        if formatted_tools:
+            payload["tools"] = formatted_tools
 
         url     = "https://openrouter.ai/api/v1/chat/completions"
         headers = {
@@ -376,11 +381,12 @@ class OpenRouterProvider(BaseLLMProvider):
             "X-Title":       "Omni Agentic Workspace",
         }
 
-        input_tokens  = len(str(messages)) // 4
-        output_text   = ""
-        start_time    = time.time()
-        max_retries   = 3
-        initial_delay = 1.0
+        input_tokens            = len(str(messages)) // 4
+        output_text             = ""
+        accumulated_tool_calls: Dict[int, Dict[str, str]] = {}
+        start_time              = time.time()
+        max_retries             = 3
+        initial_delay           = 1.0
 
         metrics.record_call_start(self.provider_name, model)
 
@@ -389,11 +395,11 @@ class OpenRouterProvider(BaseLLMProvider):
                 async with httpx.AsyncClient(timeout=45.0) as client:
                     async with client.stream("POST", url, json=payload, headers=headers) as response:
                         if response.status_code == 429:
+                            error_body = (await response.aread()).decode("utf-8", errors="ignore")
                             await cb.record_failure("rate_limit", no_trip=True)  # 429 = slow down, not broken provider
                             metrics.record_call_failure(self.provider_name, model, "rate_limit", 429)
                             raise ProviderRateLimitError(
-                                "OpenRouter streaming API rate limit exceeded (HTTP 429). "
-                                "Please wait a moment or switch to another model."
+                                parse_429_error_message(error_body, "OpenRouter streaming API")
                             )
 
                         elif response.status_code in (400, 404):
@@ -457,6 +463,15 @@ class OpenRouterProvider(BaseLLMProvider):
                                     if chunk_text:
                                         output_text += chunk_text
                                         yield {"event": "chunk", "text": chunk_text}
+                                    for tc in (delta.get("tool_calls") or []):
+                                        idx = tc.get("index", 0)
+                                        if idx not in accumulated_tool_calls:
+                                            accumulated_tool_calls[idx] = {"name": "", "arguments": ""}
+                                        func_delta = tc.get("function") or {}
+                                        if "name" in func_delta and func_delta["name"]:
+                                            accumulated_tool_calls[idx]["name"] += func_delta["name"]
+                                        if "arguments" in func_delta and func_delta["arguments"] is not None:
+                                            accumulated_tool_calls[idx]["arguments"] += func_delta["arguments"]
                                 except (KeyError, IndexError, AttributeError, json.JSONDecodeError):
                                     continue
 
@@ -473,9 +488,22 @@ class OpenRouterProvider(BaseLLMProvider):
                 metrics.record_call_failure(self.provider_name, model, "network")
                 raise Exception(f"OpenRouter streaming network error: {exc}") from exc
 
+        tool_calls_out: List[Dict[str, Any]] = []
+        for tc in accumulated_tool_calls.values():
+            if not tc["name"]:
+                continue
+            try:
+                args = json.loads(tc["arguments"]) if tc["arguments"] else {}
+            except Exception:
+                args = {}
+            tool_calls_out.append({"name": tc["name"], "arguments": args})
+
+        if tool_calls_out:
+            yield {"event": "tool_calls", "tool_calls": tool_calls_out}
+
         # ── Record success metrics ────────────────────────────────────────────
         latency_ms = int((time.time() - start_time) * 1000)
-        out_tokens = len(output_text) // 4
+        out_tokens = (len(output_text) // 4) or (len(tool_calls_out) * 5)
         await cb.record_success()
         metrics.record_call_success(self.provider_name, model, latency_ms,
                                     tokens_in=input_tokens, tokens_out=out_tokens)

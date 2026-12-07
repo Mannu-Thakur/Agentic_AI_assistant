@@ -1,11 +1,11 @@
 """
 app/services/audit_service.py
 
-Uses db.flush() + db.refresh() instead of db.commit() so audit records are
-written within the current request's transaction without prematurely committing
-the outer session.  The request lifecycle middleware (get_db) commits on clean
-exit, so audit entries are always atomically grouped with the triggering action.
+Writes audit records both to PostgreSQL/SQLite and to structured JSON logs.
+Pass commit=True for standalone / read-only / pre-exception handlers so audit
+rows persist cleanly even without get_db() auto-commit.
 """
+import inspect
 import logging
 import json
 from typing import Optional, Any, Dict
@@ -22,14 +22,14 @@ class AuditService:
         user_id: Optional[str],
         event_type: str,
         details: Optional[Dict[str, Any]] = None,
-        ip_address: Optional[str] = None
+        ip_address: Optional[str] = None,
+        commit: bool = False,
     ) -> AuditLog:
         """
         Logs a security or audit event to PostgreSQL/SQLite and to structured logs.
 
-        Uses flush() instead of commit() so the audit entry is grouped with the
-        caller's outer transaction — the outer get_db() dependency commits on
-        success and rolls back on failure.
+        Uses flush() by default so the audit entry stays within an active caller
+        transaction; pass commit=True when the handler does not otherwise commit.
         """
         audit = AuditLog(
             user_id=user_id,
@@ -41,6 +41,12 @@ class AuditService:
         try:
             await db.flush()
             await db.refresh(audit)
+            if commit:
+                commit_fn = getattr(db, "commit", None)
+                if callable(commit_fn):
+                    res = commit_fn()
+                    if inspect.isawaitable(res):
+                        await res
         except Exception as e:
             # Non-fatal: log to structured output even if DB write fails
             logger.error(f"Failed to flush audit log to DB: {e}")

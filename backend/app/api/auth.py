@@ -69,7 +69,7 @@ async def get_current_user(
     client_ip = request.client.host if request.client else "unknown"
 
     if await is_token_blacklisted(token):
-        await AuditService.log_event(db, None, "permission_failure", {"reason": "blacklisted_token"}, client_ip)
+        await AuditService.log_event(db, None, "permission_failure", {"reason": "blacklisted_token"}, client_ip, commit=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token has been revoked",
@@ -78,7 +78,7 @@ async def get_current_user(
         
     user_id = verify_token(token, "access")
     if not user_id:
-        await AuditService.log_event(db, None, "permission_failure", {"reason": "invalid_or_expired_token"}, client_ip)
+        await AuditService.log_event(db, None, "permission_failure", {"reason": "invalid_or_expired_token"}, client_ip, commit=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired access token",
@@ -87,7 +87,7 @@ async def get_current_user(
         
     # Check if user session has been revoked globally (compromise circuit breaker)
     if await is_token_blacklisted(f"user_revoked:{user_id}"):
-        await AuditService.log_event(db, user_id, "permission_failure", {"reason": "session_globally_revoked"}, client_ip)
+        await AuditService.log_event(db, user_id, "permission_failure", {"reason": "session_globally_revoked"}, client_ip, commit=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User session has been revoked due to security incident",
@@ -96,7 +96,7 @@ async def get_current_user(
         
     user = await AuthService.get_user_by_id(db, user_id)
     if not user:
-        await AuditService.log_event(db, None, "permission_failure", {"reason": "user_not_found", "user_id": user_id}, client_ip)
+        await AuditService.log_event(db, None, "permission_failure", {"reason": "user_not_found", "user_id": user_id}, client_ip, commit=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found",
@@ -169,6 +169,7 @@ async def login(
     # Audit log the login
     client_ip = request.client.host if request.client else "unknown"
     await AuditService.log_event(db, user.id, "login", {"method": "password"}, client_ip)
+    await db.commit()
 
     # Token rotation: blacklist old refresh token if exists
     old_refresh = request.cookies.get("refresh_token")
@@ -301,7 +302,7 @@ async def logout(
 
     from app.services.audit_service import AuditService
     client_ip = request.client.host if request.client else "unknown"
-    await AuditService.log_event(db, user_id, "logout", {}, client_ip)
+    await AuditService.log_event(db, user_id, "logout", {}, client_ip, commit=True)
 
     _clear_refresh_cookie(response, request)
     return {"detail": "Successfully logged out."}
@@ -366,7 +367,7 @@ async def google_callback(
         )
 
     if not state or not await verify_oauth_state(state):
-        await AuditService.log_event(db, None, "oauth_failure", {"provider": "google", "reason": "Invalid or missing OAuth state"}, client_ip)
+        await AuditService.log_event(db, None, "oauth_failure", {"provider": "google", "reason": "Invalid or missing OAuth state"}, client_ip, commit=True)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid OAuth state parameter. Possible CSRF attempt."
@@ -497,6 +498,7 @@ async def google_callback(
             await db.commit()
             await db.refresh(user)
     await AuditService.log_event(db, user.id, "login", {"method": "oauth_google"}, client_ip)
+    await db.commit()
 
     # Token rotation: blacklist old refresh token if exists
     old_refresh = request.cookies.get("refresh_token")
@@ -573,7 +575,7 @@ async def github_callback(
         )
 
     if not state or not await verify_oauth_state(state):
-        await AuditService.log_event(db, None, "oauth_failure", {"provider": "github", "reason": "Invalid or missing OAuth state"}, client_ip)
+        await AuditService.log_event(db, None, "oauth_failure", {"provider": "github", "reason": "Invalid or missing OAuth state"}, client_ip, commit=True)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid OAuth state parameter. Possible CSRF attempt."
@@ -718,6 +720,7 @@ async def github_callback(
     from app.services.audit_service import AuditService
     client_ip = request.client.host if request.client else "unknown"
     await AuditService.log_event(db, user.id, "login", {"method": "oauth_github"}, client_ip)
+    await db.commit()
 
     # Token rotation: blacklist old refresh token if exists
     old_refresh = request.cookies.get("refresh_token")
@@ -786,7 +789,7 @@ async def forgot_password(
     # Enforce rate limiting
     is_allowed = await check_reset_rate_limit(schema.email)
     if not is_allowed:
-        await AuditService.log_event(db, None, "password_reset_rate_limited", {"email": schema.email}, client_ip)
+        await AuditService.log_event(db, None, "password_reset_rate_limited", {"email": schema.email}, client_ip, commit=True)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many password reset requests for this email. Please try again in 15 minutes."
@@ -816,10 +819,10 @@ async def forgot_password(
 
         # Send email asynchronously
         await EmailService.send_password_reset_email(user.email, reset_url)
-        await AuditService.log_event(db, user.id, "password_reset_requested", {"email": user.email}, client_ip)
+        await AuditService.log_event(db, user.id, "password_reset_requested", {"email": user.email}, client_ip, commit=True)
     else:
         # User not found or OAuth-only user — log silently, don't disclose to client
-        await AuditService.log_event(db, None, "password_reset_requested_unknown_email", {"email": schema.email}, client_ip)
+        await AuditService.log_event(db, None, "password_reset_requested_unknown_email", {"email": schema.email}, client_ip, commit=True)
 
     return {"detail": "If an account exists with that email, a password reset link has been sent."}
 
@@ -848,7 +851,7 @@ async def reset_password(
 
     user_id = await verify_and_consume_reset_token(schema.token)
     if not user_id:
-        await AuditService.log_event(db, None, "password_reset_invalid_token", {}, client_ip)
+        await AuditService.log_event(db, None, "password_reset_invalid_token", {}, client_ip, commit=True)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or expired reset token. Please request a new password reset link."
@@ -864,7 +867,7 @@ async def reset_password(
     # Invalidate all active sessions (compromise circuit breaker pattern)
     await blacklist_token(f"user_revoked:{user_id}", settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600)
 
-    await AuditService.log_event(db, user_id, "password_reset_completed", {}, client_ip)
+    await AuditService.log_event(db, user_id, "password_reset_completed", {}, client_ip, commit=True)
 
     return {"detail": "Password has been reset successfully. You can now log in with your new password."}
 

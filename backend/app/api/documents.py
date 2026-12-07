@@ -491,6 +491,7 @@ async def upload_document(
                 current_user.id,
                 "document_upload",
                 {"document_id": str(doc.id), "filename": sanitized_filename, "size_bytes": size_bytes},
+                commit=True,
             )
         except Exception as audit_exc:
             # A telemetry/audit failure must not turn a committed upload into a

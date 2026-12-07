@@ -122,15 +122,47 @@ async def provider_health():
     results["redis"] = await _check_redis()
     results["redis"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
 
+    # Overlay live circuit-breaker / runtime failure signals so /health/providers
+    # does not report a provider as purely 'healthy' when recent completions failed.
+    try:
+        from app.providers.circuit_breaker import get_all_breaker_states
+        from app.providers.provider_metrics import provider_metrics
+        breaker_states = get_all_breaker_states()
+        metrics_summary = provider_metrics.get_summary().get("providers", {})
+        for pname in ("gemini", "groq", "openai", "openrouter"):
+            entry = results.get(pname)
+            if not entry or entry.get("status") == "unconfigured":
+                continue
+            b_state = (breaker_states.get(pname) or {}).get("state")
+            p_stat = metrics_summary.get(pname) or {}
+            entry["circuit_state"] = b_state or "closed"
+            calls = int(p_stat.get("total_calls", 0) or 0)
+            succ = int(p_stat.get("successes", 0) or 0)
+            fails = int(p_stat.get("failures", 0) or 0)
+            if b_state == "open" or (calls > 0 and succ == 0 and fails > 0):
+                entry["status"] = "degraded"
+                entry["runtime_failures"] = fails
+                entry["rate_limit_hits"] = int(p_stat.get("rate_limit_hits", 0) or 0)
+    except Exception as _hb_err:
+        logger.debug(f"[Health] Runtime status overlay skipped: {_hb_err}")
+
     overall = "healthy" if all(
         v.get("status") in ("healthy", "unconfigured")
         for v in results.values()
     ) else "degraded"
 
+    embeddings_status = None
+    try:
+        from app.embeddings.embedding_service import EmbeddingService
+        embeddings_status = EmbeddingService.get_embedding_backend_status()
+    except Exception:
+        pass
+
     return {
-        "overall":   overall,
-        "timestamp": time.time(),
-        "providers": results,
+        "overall":    overall,
+        "timestamp":  time.time(),
+        "providers":  results,
+        "embeddings": embeddings_status,
     }
 
 

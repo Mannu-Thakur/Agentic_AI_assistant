@@ -170,7 +170,8 @@ class MemoryService:
         from app.services.audit_service import AuditService
         await AuditService.log_event(
             db, user_id, "memory_write",
-            {"memory_id": mem.id, "category": category, "action": "create", "content": content[:100]}
+            {"memory_id": mem.id, "category": category, "action": "create", "content": content[:100]},
+            commit=True,
         )
 
         await cache_delete_pattern(f"memories:{user_id}:*")
@@ -200,7 +201,8 @@ class MemoryService:
         from app.services.audit_service import AuditService
         await AuditService.log_event(
             db, user_id, "memory_write",
-            {"memory_id": memory_id, "action": "delete"}
+            {"memory_id": memory_id, "action": "delete"},
+            commit=True,
         )
 
         await cache_delete_pattern(f"memories:{user_id}:*")

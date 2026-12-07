@@ -141,30 +141,11 @@ def _trace_graph_node(node_name, node_fn):
 #  Conditional edge functions
 # ─────────────────────────────────────────────────────────────────────────────
 
-def route_after_classify(state: AgentState) -> str:
-    """
-    After intent classification:
-      is_ambiguous=True → clarification
-      MEMORY_WRITE → memory_write (short-circuits the full pipeline)
-      WEB_SEARCH | NEWS | CURRENT_EVENTS (not private doc) → execute_web_search (direct web search tool execution)
-      NORMAL_CHAT | DOCUMENT_QA | VISION → check_retrieval (bypasses tool planning for fast single-turn path)
-      Everything else (COMPLEX, MCP_TOOL, CODE_EXECUTION, etc.) → planner
-    """
-    # classify_intent_node records the selected stage in state and emits the
-    # same safe routing summary to the client.  Prefer it so the UI and graph
-    # cannot diverge; retain the explicit logic below as a backward-compatible
-    # fallback for callers that construct state by hand.
-    announced_stage = state.get("routing_next_step")
-    if announced_stage in {"clarification", "memory_write", "execute_web_search", "check_retrieval", "planner"}:
-        return announced_stage
-
-    if state.get("is_ambiguous", False):
-        return "clarification"
+def _route_execution_stage(state: AgentState) -> str:
+    """Route non-memory, non-clarification turns into search, retrieval, or planner."""
     intent = state.get("intent", INTENT_NORMAL_CHAT)
     is_private = state.get("is_private_doc_query", False)
     images = state.get("images") or []
-    if intent == INTENT_MEMORY_WRITE:
-        return "memory_write"
     # If images are present and intent is WEB_SEARCH, do not execute text-only search directly
     # because the entity name/context is inside the image. Routing through check_retrieval ->
     # generate_response allows the vision LLM to inspect the image and call tavily_search dynamically.
@@ -182,6 +163,37 @@ def route_after_classify(state: AgentState) -> str:
     ) or (images and intent in (INTENT_WEB_SEARCH, INTENT_NEWS, INTENT_CURRENT_EVENTS)):
         return "check_retrieval"
     return "planner"
+
+
+def route_after_classify(state: AgentState) -> str:
+    """
+    After intent classification:
+      is_ambiguous=True → clarification
+      MEMORY_WRITE or compound turn with memory_write_content → memory_write
+      WEB_SEARCH | NEWS | CURRENT_EVENTS (not private doc) → execute_web_search
+      NORMAL_CHAT | DOCUMENT_QA | VISION → check_retrieval
+      Everything else (COMPLEX, MCP_TOOL, CODE_EXECUTION, MULTI_STEP, etc.) → planner
+    """
+    if state.get("is_ambiguous", False):
+        return "clarification"
+    intent = state.get("intent", INTENT_NORMAL_CHAT)
+    if intent == INTENT_MEMORY_WRITE:
+        return "memory_write"
+    if state.get("memory_write_content") and not (state.get("memory_status") or {}).get("write_executed"):
+        return "memory_write"
+
+    announced_stage = state.get("routing_next_step")
+    if announced_stage in {"clarification", "memory_write", "execute_web_search", "check_retrieval", "planner"}:
+        return announced_stage
+
+    return _route_execution_stage(state)
+
+
+def route_after_memory_write(state: AgentState) -> str:
+    """Pure memory writes terminate immediately; compound turns continue execution."""
+    if state.get("intent", INTENT_MEMORY_WRITE) == INTENT_MEMORY_WRITE:
+        return END
+    return _route_execution_stage(state)
 
 
 def route_retrieval(state: AgentState) -> str:
@@ -279,8 +291,17 @@ workflow.add_conditional_edges(
 # Direct web search execution → generate_response
 workflow.add_edge("execute_web_search", "generate_response")
 
-# Terminals for short-circuits
-workflow.add_edge("memory_write",  END)
+# Pure memory_write terminates; compound memory+action continues into pipeline
+workflow.add_conditional_edges(
+    "memory_write",
+    route_after_memory_write,
+    {
+        END:                  END,
+        "execute_web_search": "execute_web_search",
+        "check_retrieval":    "check_retrieval",
+        "planner":            "planner",
+    },
+)
 workflow.add_edge("clarification", END)
 
 # planner → tool_planner (Phase 3)
@@ -359,52 +380,61 @@ _AGENT_CHECKPOINT_DB = os.getenv(
     str(Path("data") / "agent_checkpoints.db")
 )
 
+def _wrap_compiled_graph(compiled):
+    """Ensure every graph invocation supplies a default thread_id for checkpointing."""
+    _orig_ainvoke = compiled.ainvoke
+    _orig_invoke = compiled.invoke
+
+    async def _safe_ainvoke(input, config=None, **kwargs):
+        config = {} if config is None else dict(config)
+        cfg = dict(config.get("configurable") or {})
+        if "thread_id" not in cfg:
+            cfg["thread_id"] = str(cfg.get("chat_id") or "default_thread")
+        config["configurable"] = cfg
+        return await _orig_ainvoke(input, config, **kwargs)
+
+    def _safe_invoke(input, config=None, **kwargs):
+        config = {} if config is None else dict(config)
+        cfg = dict(config.get("configurable") or {})
+        if "thread_id" not in cfg:
+            cfg["thread_id"] = str(cfg.get("chat_id") or "default_thread")
+        config["configurable"] = cfg
+        return _orig_invoke(input, config, **kwargs)
+
+    compiled.ainvoke = _safe_ainvoke
+    compiled.invoke = _safe_invoke
+    return compiled
+
+
 def _build_agent_graph():
     """
-    Compile the agent workflow with the best available checkpointer.
-    langgraph-checkpoint-sqlite v3.x requires AsyncSqliteSaver inside
-    a running event loop, so we use MemorySaver here for module-level init.
+    Compile the fallback agent workflow with MemorySaver at import time.
+    For durable cross-restart SQLite checkpointing inside an active event loop,
+    callers should use get_agent_graph_with_sqlite().
     """
     import logging
     _log = logging.getLogger("agent.graph")
     try:
         from langgraph.checkpoint.memory import MemorySaver
         Path(_AGENT_CHECKPOINT_DB).parent.mkdir(parents=True, exist_ok=True)
-        memory   = MemorySaver()
-        compiled = workflow.compile(checkpointer=memory)
+        compiled = workflow.compile(checkpointer=MemorySaver())
         _log.info("[AgentGraph] Compiled with MemorySaver (per-process persistence).")
-
-        _orig_ainvoke = compiled.ainvoke
-        _orig_invoke = compiled.invoke
-
-        async def _safe_ainvoke(input, config=None, **kwargs):
-            if config is None:
-                config = {}
-            else:
-                config = dict(config)
-            cfg = dict(config.get("configurable") or {})
-            if "thread_id" not in cfg:
-                cfg["thread_id"] = str(cfg.get("chat_id") or "default_thread")
-            config["configurable"] = cfg
-            return await _orig_ainvoke(input, config, **kwargs)
-
-        def _safe_invoke(input, config=None, **kwargs):
-            if config is None:
-                config = {}
-            else:
-                config = dict(config)
-            cfg = dict(config.get("configurable") or {})
-            if "thread_id" not in cfg:
-                cfg["thread_id"] = str(cfg.get("chat_id") or "default_thread")
-            config["configurable"] = cfg
-            return _orig_invoke(input, config, **kwargs)
-
-        compiled.ainvoke = _safe_ainvoke
-        compiled.invoke = _safe_invoke
-        return compiled
+        return _wrap_compiled_graph(compiled)
     except Exception as exc:
         _log.warning(f"[AgentGraph] MemorySaver unavailable ({exc}), compiling stateless.")
         return workflow.compile()
 
+
 agent_graph = _build_agent_graph()
+
+
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def get_agent_graph_with_sqlite():
+    """Compile agent workflow with durable AsyncSqliteSaver checkpointing."""
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    Path(_AGENT_CHECKPOINT_DB).parent.mkdir(parents=True, exist_ok=True)
+    async with AsyncSqliteSaver.from_conn_string(_AGENT_CHECKPOINT_DB) as saver:
+        yield _wrap_compiled_graph(workflow.compile(checkpointer=saver))
 
