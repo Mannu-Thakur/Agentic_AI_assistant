@@ -253,8 +253,8 @@ class GroqProvider(BaseLLMProvider):
             "Content-Type":  "application/json",
         }
 
-        max_retries   = 3
-        initial_delay = 1.0
+        max_retries   = 1
+        initial_delay = 0.5
         data          = None
 
         metrics.record_call_start(self.provider_name, model)
@@ -454,8 +454,8 @@ class GroqProvider(BaseLLMProvider):
         output_text            = ""
         start_time             = time.time()
         accumulated_tool_calls: Dict[int, dict] = {}
-        max_retries            = 3
-        initial_delay          = 1.0
+        max_retries            = 1
+        initial_delay          = 0.5
 
         metrics.record_call_start(self.provider_name, model)
 

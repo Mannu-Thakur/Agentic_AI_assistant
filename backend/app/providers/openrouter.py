@@ -208,8 +208,8 @@ class OpenRouterProvider(BaseLLMProvider):
             "X-Title":       "Omni Agentic Workspace",
         }
 
-        max_retries   = 3
-        initial_delay = 1.0
+        max_retries   = 1
+        initial_delay = 0.5
         data          = None
 
         metrics.record_call_start(self.provider_name, model)
@@ -385,8 +385,8 @@ class OpenRouterProvider(BaseLLMProvider):
         output_text             = ""
         accumulated_tool_calls: Dict[int, Dict[str, str]] = {}
         start_time              = time.time()
-        max_retries             = 3
-        initial_delay           = 1.0
+        max_retries             = 1
+        initial_delay           = 0.5
 
         metrics.record_call_start(self.provider_name, model)
 

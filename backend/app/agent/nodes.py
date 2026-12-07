@@ -1046,6 +1046,23 @@ def _mark_provider_rate_limited(key_name: str, api_key: Optional[str] = None) ->
     )
 
 
+def _should_cooldown_provider(err_str: str) -> bool:
+    """Return True when an error indicates quota exhaustion, rate limits, or a 5xx/timeout outage."""
+    if not err_str:
+        return False
+    if is_quota_exhaustion(err_str):
+        return True
+    low = err_str.lower()
+    return any(
+        tok in low
+        for tok in (
+            "429", "rate limit", "rate_limit", "ratelimit",
+            "500", "502", "503", "504", "server error",
+            "timed out", "timeout", "overloaded", "unavailable",
+        )
+    )
+
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Lightweight "judge" LLM call  (non-streaming, returns parsed JSON dict)
@@ -1109,7 +1126,7 @@ async def _call_llm_judge(prompt: str, config: dict) -> Optional[dict]:
                 raise
         except Exception as e:
             err_str = str(e)
-            if is_quota_exhaustion(err_str):
+            if _should_cooldown_provider(err_str):
                 _mark_provider_rate_limited(key_name, api_key=api_key)
             logger.warning(f"Judge call failed on {key_name}/{model}: {e}")
             continue
@@ -1166,7 +1183,7 @@ async def _call_llm_text(prompt: str, config: dict, max_tokens: int = 256) -> Op
             return raw
         except Exception as e:
             err_str = str(e)
-            if is_quota_exhaustion(err_str):
+            if _should_cooldown_provider(err_str):
                 _mark_provider_rate_limited(key_name, api_key=api_key)
             logger.warning(f"Text call failed on {key_name}/{model}: {e}")
             continue
@@ -4497,10 +4514,30 @@ async def generate_response_node(
                     f"[Fallback] Provider '{current_prov_name}' account quota exhausted. "
                     f"Skipping remaining models for this provider."
                 )
+                _mark_provider_rate_limited(current_prov_name, api_key=current_key)
                 skipped_providers.add(current_prov_name)
                 continue
 
-            # Per-model rate limit or other error: advance to next candidate model or provider
+            err_low = err_str.lower()
+            is_provider_outage = (
+                is_payment_error
+                or any(tok in err_low for tok in (
+                    "500", "502", "503", "504", "server error",
+                    "timed out", "timeout", "circuit breaker is open",
+                    "401", "unauthorized", "invalid api key", "invalid_api_key",
+                ))
+            )
+            if is_provider_outage:
+                logger.warning(
+                    f"[Fallback] Provider '{current_prov_name}' hit outage/auth failure ({type(e).__name__}). "
+                    f"Skipping remaining models for this provider."
+                )
+                if not is_payment_error and "401" not in err_low and "invalid api key" not in err_low:
+                    _mark_provider_rate_limited(current_prov_name, api_key=current_key)
+                skipped_providers.add(current_prov_name)
+                continue
+
+            # Per-model rate limit or model-specific error: advance to next candidate model or provider
             continue
 
     # ── Tesseract OCR Rescue: If all vision provider attempts failed ──────────
