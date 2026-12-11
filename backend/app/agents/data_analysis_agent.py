@@ -78,10 +78,15 @@ class DataAnalysisAgent(BaseAgent):
                 if data_str:
                     df = pd.read_csv(io.StringIO(data_str))
                 elif data_path:
-                    if data_path.endswith(".xlsx") or data_path.endswith(".xls"):
-                        df = pd.read_excel(data_path)
-                    else:
-                        df = pd.read_csv(data_path)
+                    from pathlib import Path
+                    from app.core.storage_service import storage_service
+                    async with storage_service.materialize_file(
+                        data_path, suffix=Path(data_path).suffix
+                    ) as local_data_path:
+                        if local_data_path.endswith(".xlsx") or local_data_path.endswith(".xls"):
+                            df = pd.read_excel(local_data_path)
+                        else:
+                            df = pd.read_csv(local_data_path)
 
                 # Generate statistical summary
                 stats_summary = df.describe(include="all").to_string()

@@ -148,6 +148,11 @@ async def provider_health_check_loop():
 
             logger.info("Provider health checks completed.")
             failure_count = 0   # reset back-off on success
+            try:
+                from app.core.cloudwatch import publish_runtime_metrics_to_cloudwatch
+                await publish_runtime_metrics_to_cloudwatch()
+            except Exception as _cw_err:
+                logger.debug(f"[HealthCheck] CloudWatch metric snapshot skipped: {_cw_err}")
 
         except Exception as e:
             logger.error(f"Error in provider health check loop: {e}")

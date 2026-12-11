@@ -181,10 +181,13 @@ class JobQueue:
         job_id: str,
         from_index: int = 0,
         timeout: float = 180.0,
+        keepalive_interval: Optional[float] = None,
     ) -> AsyncGenerator[JobEvent, None]:
         """
         Async generator that yields events as they arrive.
         Call with from_index=0 to receive all events from the start.
+        When keepalive_interval is set, emits a synthetic _keepalive event so
+        reverse proxies / AWS ALB do not close long quiet SSE connections.
         """
         job = self._jobs.get(job_id)
         if not job:
@@ -192,12 +195,14 @@ class JobQueue:
 
         idx = from_index
         deadline = time.time() + timeout
+        last_activity = time.monotonic()
 
         while True:
             # Yield any buffered events first
             while idx < len(job.events):
                 yield job.events[idx]
                 idx += 1
+                last_activity = time.monotonic()
 
             # Stop if job is done
             if job.status in ("complete", "error"):
@@ -215,12 +220,21 @@ class JobQueue:
                 job._event_signal.clear()
                 if idx < len(job.events):
                     continue
+                wait_slice = min(remaining, 5.0)
+                if keepalive_interval is not None and keepalive_interval > 0:
+                    wait_slice = min(wait_slice, keepalive_interval)
                 await asyncio.wait_for(
                     asyncio.shield(job._event_signal.wait()),
-                    timeout=min(remaining, 5.0),
+                    timeout=wait_slice,
                 )
             except asyncio.TimeoutError:
-                pass
+                if (
+                    keepalive_interval is not None
+                    and keepalive_interval > 0
+                    and (time.monotonic() - last_activity) >= keepalive_interval
+                ):
+                    last_activity = time.monotonic()
+                    yield JobEvent(event_type="_keepalive", data={})
 
     async def _worker_loop(self) -> None:
         """Continuously processes jobs from the queue."""

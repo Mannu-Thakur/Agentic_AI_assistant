@@ -297,6 +297,28 @@ class Settings(BaseSettings):
     # When set, injects domain-specific context into agent system prompts.
     DOMAIN_MODE: Optional[str] = None
 
+    # AWS Cloud Integrations (optional — local defaults remain active when unset)
+    AWS_REGION: Optional[str] = None
+    AWS_RDS_CA_BUNDLE: Optional[str] = None
+    AWS_S3_BUCKET: Optional[str] = None
+    AWS_S3_PREFIX: str = ""
+    AWS_S3_PRESIGNED_TTL_SECONDS: int = 300
+    AWS_CLOUDWATCH_METRICS_ENABLED: bool = False
+    AWS_CLOUDWATCH_NAMESPACE: str = "OmniAgenticWorkspace"
+    SANDBOX_MODE: str = "http"  # "http" (isolated container) | "lambda" (AWS Lambda)
+    AWS_LAMBDA_SANDBOX_FUNCTION: Optional[str] = None
+    TRUST_PROXY_HEADERS: bool = False
+    TRUSTED_PROXY_CIDRS: str = "127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    SSE_KEEPALIVE_INTERVAL_SECONDS: float = 25.0
+
+    @field_validator("SANDBOX_MODE")
+    @classmethod
+    def _validate_sandbox_mode(cls, v: str) -> str:
+        mode = (v or "http").strip().lower()
+        if mode not in {"http", "lambda"}:
+            raise ValueError(f"SANDBOX_MODE must be 'http' or 'lambda', got {v!r}")
+        return mode
+
     model_config = SettingsConfigDict(
         env_file=(".env", "backend/.env"),
         env_file_encoding="utf-8",
@@ -356,7 +378,18 @@ class Settings(BaseSettings):
                 )
 
         if self.ENABLE_CODE_EXECUTION:
-            if not self.CODE_SANDBOX_URL or not self.SANDBOX_SHARED_SECRET:
+            if self.SANDBOX_MODE == "lambda":
+                if not self.AWS_LAMBDA_SANDBOX_FUNCTION:
+                    if self.ENVIRONMENT in ("staging", "production"):
+                        raise ValueError(
+                            "ENABLE_CODE_EXECUTION with SANDBOX_MODE='lambda' requires "
+                            "AWS_LAMBDA_SANDBOX_FUNCTION outside development."
+                        )
+                    logger.warning(
+                        "[Sandbox] Lambda code execution is enabled without "
+                        "AWS_LAMBDA_SANDBOX_FUNCTION; execution will fail closed."
+                    )
+            elif not self.CODE_SANDBOX_URL or not self.SANDBOX_SHARED_SECRET:
                 if self.ENVIRONMENT in ("staging", "production"):
                     raise ValueError(
                         "ENABLE_CODE_EXECUTION requires CODE_SANDBOX_URL and "

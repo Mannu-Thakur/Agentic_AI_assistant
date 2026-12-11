@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from app.core.config import settings
+from app.core.storage_service import build_s3_key, build_s3_uri, is_s3_uri, s3_enabled, storage_service
 
 logger = logging.getLogger("agents.artifacts")
 
@@ -114,19 +115,28 @@ class ArtifactStore:
     deleted = await store.delete(artifact_id)
     """
 
-    def __init__(self, base_dir: Optional[Path | str] = None) -> None:
+    def __init__(
+        self,
+        base_dir: Optional[Path | str] = None,
+        *,
+        enable_s3: Optional[bool] = None,
+    ) -> None:
         self._index: Dict[str, Artifact] = {}
         self._index_mtime_ns: int = 0
         self._lock = asyncio.Lock()
         configured_base = base_dir if base_dir is not None else settings.ARTIFACT_DIR
         self._base = Path(configured_base).expanduser().resolve()
         self._base.mkdir(parents=True, exist_ok=True)
+        self._s3_enabled = bool(enable_s3) if enable_s3 is not None else (base_dir is None and s3_enabled())
         self._load_index()
 
     # ── Persistence ──────────────────────────────────────────────────────────
 
     def _index_path(self) -> Path:
         return self._base / ".index.json"
+
+    def _s3_index_key(self) -> str:
+        return build_s3_key("artifacts", "index.json")
 
     @staticmethod
     def _validate_component(value: str, label: str) -> str:
@@ -162,12 +172,32 @@ class ArtifactStore:
         return path
 
     def _load_index(self) -> None:
-        """Load persisted artifact index on startup."""
+        """Load persisted artifact index on startup (local disk or S3 backup)."""
         idx_path = self._index_path()
+        raw_text: Optional[str] = None
         if idx_path.exists():
+            self._index_mtime_ns = idx_path.stat().st_mtime_ns
+            raw_text = idx_path.read_text(encoding="utf-8")
+        elif self._s3_enabled and settings.AWS_S3_BUCKET:
             try:
+                client = storage_service._client()
+                resp = client.get_object(
+                    Bucket=settings.AWS_S3_BUCKET.strip(),
+                    Key=self._s3_index_key(),
+                )
+                body = resp["Body"]
+                try:
+                    raw_text = body.read().decode("utf-8")
+                finally:
+                    body.close()
+                idx_path.write_text(raw_text, encoding="utf-8")
                 self._index_mtime_ns = idx_path.stat().st_mtime_ns
-                data = json.loads(idx_path.read_text(encoding="utf-8"))
+            except Exception:
+                raw_text = None
+
+        if raw_text:
+            try:
+                data = json.loads(raw_text)
                 loaded: Dict[str, Artifact] = {}
                 for item in data:
                     art = Artifact(**item)
@@ -177,9 +207,14 @@ class ArtifactStore:
                     expected_path = self._path_under_base(
                         art.user_id, art.session_id, art.filename
                     )
+                    has_s3 = self._s3_enabled and is_s3_uri((art.metadata or {}).get("s3_uri"))
                     # Do not trust an old/corrupted index path.  An item is
-                    # accepted only when it resolves to its expected tenant path.
-                    if art.path and Path(art.path).resolve() == expected_path and expected_path.is_file():
+                    # accepted only when it resolves to its expected tenant path
+                    # or carries a verified S3 URI when S3 backing is enabled.
+                    if has_s3:
+                        art.path = str(expected_path)
+                        loaded[art.id] = art
+                    elif art.path and Path(art.path).resolve() == expected_path and expected_path.is_file():
                         loaded[art.id] = art
                 self._index = loaded
                 logger.info(f"[ArtifactStore] Loaded {len(self._index)} artifact(s) from index.")
@@ -196,14 +231,21 @@ class ArtifactStore:
             pass
 
     async def _save_index(self) -> None:
-        """Persist the index to disk (called after mutations)."""
+        """Persist the index to disk and (if enabled) mirror to Amazon S3."""
         try:
             data = [art.to_index_dict() for art in self._index.values()]
+            payload_json = json.dumps(data, indent=2)
             index_path = self._index_path()
             temp_path = index_path.with_suffix(".tmp")
-            temp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            temp_path.write_text(payload_json, encoding="utf-8")
             os.replace(temp_path, index_path)
             self._index_mtime_ns = index_path.stat().st_mtime_ns
+            if self._s3_enabled and settings.AWS_S3_BUCKET:
+                await storage_service.put_bytes(
+                    self._s3_index_key(),
+                    payload_json.encode("utf-8"),
+                    content_type="application/json",
+                )
         except Exception as e:
             logger.warning(f"[ArtifactStore] Could not save index: {e}")
 
@@ -264,6 +306,14 @@ class ArtifactStore:
                 except Exception:
                     pass
 
+            art_metadata = dict(metadata or {})
+            if self._s3_enabled and settings.AWS_S3_BUCKET:
+                s3_key = build_s3_key("artifacts", user_id, session_id, safe_filename)
+                mime_type = ARTIFACT_TYPES.get(artifact_type, {}).get("mime", "application/octet-stream")
+                art_metadata["s3_uri"] = await storage_service.put_bytes(
+                    s3_key, content_bytes, content_type=mime_type
+                )
+
             artifact = Artifact(
                 id=art_id,
                 type=artifact_type,
@@ -275,7 +325,7 @@ class ArtifactStore:
                 size_bytes=size,
                 description=description,
                 download_url=f"/api/v1/artifacts/{art_id}/download",
-                metadata=metadata or {},
+                metadata=art_metadata,
                 preview=preview,
             )
             self._index[art_id] = artifact
@@ -303,6 +353,26 @@ class ArtifactStore:
             if p.is_file() and p.resolve() == Path(art.path).resolve():
                 return p
         return None
+
+    async def async_get_path(self, artifact_id: str) -> Optional[Path]:
+        """Return local artifact path, lazily restoring from S3 if absent locally."""
+        local_path = self.get_path(artifact_id)
+        if local_path is not None:
+            return local_path
+        art = self._index.get(artifact_id)
+        s3_uri = (art.metadata or {}).get("s3_uri") if art else None
+        if not art or not self._s3_enabled or not is_s3_uri(s3_uri):
+            return None
+        try:
+            expected = self._path_under_base(art.user_id, art.session_id, art.filename)
+            data = await storage_service.get_bytes(s3_uri)
+            expected.parent.mkdir(parents=True, exist_ok=True)
+            expected.write_bytes(data)
+            art.path = str(expected.resolve())
+            return expected
+        except Exception as exc:
+            logger.warning("[ArtifactStore] S3 restore failed for %s: %s", artifact_id, exc)
+            return None
 
     def list_by_session(self, session_id: str) -> List[Artifact]:
         self._sync_index_from_disk()
@@ -339,12 +409,15 @@ class ArtifactStore:
                     file_path = candidate
             except (OSError, ValueError):
                 file_path = None
+            s3_uri = (art.metadata or {}).get("s3_uri")
             self._index.pop(artifact_id, None)
             if file_path:
                 try:
                     file_path.unlink(missing_ok=True)
                 except Exception as e:
                     logger.warning(f"[ArtifactStore] Could not delete file: {e}")
+            if self._s3_enabled and is_s3_uri(s3_uri):
+                await storage_service.delete_file(s3_uri)
             await self._save_index()
             return True
 

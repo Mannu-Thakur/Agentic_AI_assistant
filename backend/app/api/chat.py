@@ -485,27 +485,26 @@ async def stream_agent_message(
                         _seen_names.add(_d.filename)
                         _recent_docs.append(_d)
 
+            from app.core.storage_service import storage_service, is_s3_uri
             for _rdoc in _recent_docs:
                 logger.info(
                     f"[ChatUpload] Doc '{_rdoc.filename}' status={_rdoc.status} "
                     f"path={_rdoc.storage_path}"
                 )
-                if not _rdoc.storage_path or not os.path.exists(_rdoc.storage_path):
-                    # Check in UPLOAD_DIR with basename
-                    _fallback_path = os.path.join(settings.UPLOAD_DIR, os.path.basename(_rdoc.storage_path or ""))
-                    if os.path.exists(_fallback_path):
-                        _rdoc.storage_path = _fallback_path
-                    else:
-                        logger.warning(f"[ChatUpload] File missing on disk: {_rdoc.storage_path}")
-                        continue
-                _fext = os.path.splitext(_rdoc.storage_path)[1].lower()
+                if not await storage_service.async_exists(_rdoc.storage_path):
+                    logger.warning(f"[ChatUpload] File missing on storage: {_rdoc.storage_path}")
+                    continue
+                _fext = os.path.splitext(_rdoc.storage_path or _rdoc.filename or "")[1].lower()
                 if _fext in _IMAGE_EXTENSIONS:
                     continue  # images handled via vision path
                 try:
                     _ftype = _rdoc.file_type or _fext.lstrip(".")
-                    _raw_text = await asyncio.to_thread(
-                        _PS.extract_text, _rdoc.storage_path, _ftype
-                    )
+                    async with storage_service.materialize_file(
+                        _rdoc.storage_path, suffix=_fext
+                    ) as _local_doc_path:
+                        _raw_text = await asyncio.to_thread(
+                            _PS.extract_text, _local_doc_path, _ftype
+                        )
                     if _raw_text and _raw_text.strip():
                         _truncated = _raw_text.strip()[:40_000]
                         _inline_parts.append(
@@ -530,18 +529,18 @@ async def stream_agent_message(
     elif _upload_tag_match or (user_docs and any(d.chat_id == chat_id for d in user_docs)):
         logger.warning(f"[ChatUpload] inline_doc_context is EMPTY — LLM will get no document content")
 
-    # Build uploaded_file_paths: include docs on disk for this chat/user regardless of status
-    # (status='failed' docs still have their file on disk and can be parsed inline)
+    # Build uploaded_file_paths: include docs available in local or S3 storage
     uploaded_file_paths = []
     _all_candidate_docs = list(user_docs)
     for _d in _recent_docs:
         if not any(cd.id == _d.id for cd in _all_candidate_docs):
             _all_candidate_docs.append(_d)
 
+    from app.core.storage_service import storage_service as _doc_storage
     for doc in _all_candidate_docs:
         if (
             doc.storage_path
-            and os.path.exists(doc.storage_path)
+            and await _doc_storage.async_exists(doc.storage_path)
             and not any(doc.storage_path.lower().endswith(ext) for ext in _IMAGE_EXTENSIONS)
         ):
             if doc.storage_path not in uploaded_file_paths:
@@ -808,11 +807,12 @@ async def stream_agent_message(
             return
 
           # Event-driven queue fetch with deadline-aware timeout
+          keepalive_window = max(5.0, float(getattr(settings, "SSE_KEEPALIVE_INTERVAL_SECONDS", 25.0)))
           get_task = asyncio.create_task(queue.get())
           done_set, _ = await asyncio.wait(
               [get_task, task],
               return_when=asyncio.FIRST_COMPLETED,
-              timeout=min(remaining, 30.0),   # wake up at least every 30s to check deadline
+              timeout=min(remaining, keepalive_window),
           )
 
           if get_task in done_set:
@@ -843,8 +843,8 @@ async def stream_agent_message(
               queue.task_done()
             break
           else:
-            # asyncio.wait timed out (neither queue nor task finished in 30s window)
-            # Loop will re-check hard deadline at top of next iteration.
+            # asyncio.wait timed out (neither queue nor task finished in keepalive window).
+            # Emit an SSE comment heartbeat so AWS ELB/ALB 60s idle timeouts never drop the stream.
             if not get_task.done():
               get_task.cancel()
               # MED-6 FIX: await to suppress warnings
@@ -852,6 +852,7 @@ async def stream_agent_message(
                   await get_task
               except (asyncio.CancelledError, Exception):
                   pass
+            yield ": keepalive\n\n"
 
         except Exception as err:
           logger.error(f"ERROR IN QUEUE LOOP: {err}")

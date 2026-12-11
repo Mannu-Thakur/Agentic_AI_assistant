@@ -146,7 +146,16 @@ async def _sse_stream(job: Job, from_index: int) -> AsyncGenerator[str, None]:
     """Yield SSE-formatted events for a job."""
     event_id = from_index
     emitted_terminal = False
-    async for event in job_queue.tail_events(job.id, from_index=from_index, timeout=300.0):
+    keepalive = max(5.0, float(getattr(settings, "SSE_KEEPALIVE_INTERVAL_SECONDS", 25.0)))
+    async for event in job_queue.tail_events(
+        job.id,
+        from_index=from_index,
+        timeout=300.0,
+        keepalive_interval=keepalive,
+    ):
+        if event.event_type == "_keepalive":
+            yield ": keepalive\n\n"
+            continue
         event_id += 1
         data = json.dumps({**event.data, "event_type": event.event_type})
         yield f"id: {event_id}\n"

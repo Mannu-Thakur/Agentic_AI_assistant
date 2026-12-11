@@ -178,4 +178,22 @@ class RequestTelemetry:
         }
 
         logger.info(json.dumps(payload))
+        try:
+            from app.core.cloudwatch import emit_emf_metric
+            emit_emf_metric(
+                metrics=[
+                    ("AgentTotalLatencyMs", float(self.total_latency_ms), "Milliseconds"),
+                    ("AgentLLMLatencyMs", float(self.llm_latency_ms), "Milliseconds"),
+                    ("AgentRetrievalLatencyMs", float(self.retrieval_latency_ms), "Milliseconds"),
+                    ("AgentTokenEstimate", float(self.token_estimate), "Count"),
+                ],
+                dimensions={
+                    "LLMProvider": self.llm_provider,
+                    "Intent": self.intent,
+                    "EvidenceVerdict": self.evidence_verdict,
+                },
+                extra_fields={"request_id": self.request_id},
+            )
+        except Exception:
+            pass
         return payload

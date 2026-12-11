@@ -135,16 +135,25 @@ async def get_artifact(
 @router.get("/{artifact_id}/download")
 async def download_artifact(
     artifact_id: str,
+    presigned: bool = False,
     current_user=Depends(get_current_user),
 ):
-    """Download the artifact file."""
+    """Download the artifact file (from local store or restored from S3)."""
     art = artifact_store.get(artifact_id)
     if not art:
         raise HTTPException(status_code=404, detail="Artifact not found")
     if art.user_id != str(current_user.id):
         raise HTTPException(status_code=403, detail="Access denied")
 
-    file_path = artifact_store.get_path(artifact_id)
+    s3_uri = (art.metadata or {}).get("s3_uri")
+    if presigned and s3_uri:
+        from fastapi.responses import RedirectResponse
+        from app.core.storage_service import storage_service
+        url = await storage_service.generate_presigned_url(s3_uri, filename=art.filename)
+        if url:
+            return RedirectResponse(url=url, status_code=307)
+
+    file_path = await artifact_store.async_get_path(artifact_id)
     if not file_path:
         raise HTTPException(status_code=404, detail="Artifact file not found on disk")
 

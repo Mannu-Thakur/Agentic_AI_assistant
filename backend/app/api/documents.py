@@ -18,6 +18,7 @@ from app.schemas.document import DocumentOut
 from app.services.document_service import DocumentService
 from app.services.parser_service import ParserService
 from app.core.config import settings
+from app.core.storage_service import is_s3_uri, storage_service
 
 logger = logging.getLogger(__name__)
 
@@ -398,13 +399,20 @@ async def upload_document(
     # ── 10. Persist & schedule ingestion ─────────────────────────────────────
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     unique_filename = f"{uuid.uuid4()}{ext}"
-    storage_path = os.path.join(settings.UPLOAD_DIR, unique_filename)
+    local_scratch_path = os.path.join(settings.UPLOAD_DIR, unique_filename)
+    storage_path = local_scratch_path
 
     try:
-        with open(storage_path, "wb") as fh:
-            fh.write(contents)
+        storage_path = await storage_service.save_upload(
+            local_scratch_path,
+            contents,
+            user_id=current_user.id,
+            unique_filename=unique_filename,
+            content_type=client_mime or "application/octet-stream",
+        )
         del contents  # release large buffer
     except Exception as exc:
+        storage_service.cleanup_local_scratch(local_scratch_path, "s3://cleanup")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to write file to storage: {exc}",
@@ -438,14 +446,17 @@ async def upload_document(
             user_api_key = settings.GEMINI_API_KEY or None
 
         async def _ingest_and_extract():
-            await ParserService.process_document_ingestion(
-                document_id=doc.id,
-                user_id=current_user.id,
-                file_path=storage_path,
-                filename=sanitized_filename,
-                file_type=file_type_cleaned,
-                api_key=user_api_key,
-            )
+            try:
+                await ParserService.process_document_ingestion(
+                    document_id=doc.id,
+                    user_id=current_user.id,
+                    file_path=local_scratch_path,
+                    filename=sanitized_filename,
+                    file_type=file_type_cleaned,
+                    api_key=user_api_key,
+                )
+            finally:
+                storage_service.cleanup_local_scratch(local_scratch_path, storage_path)
             # ── GraphRAG: async entity extraction (non-blocking) ──────────────────────
             if settings.GRAPHRAG_ENABLED:
                 try:
@@ -501,12 +512,8 @@ async def upload_document(
         return doc
 
     except Exception as exc:
-        if os.path.exists(storage_path):
-            try:
-                os.remove(storage_path)
-            except Exception as _cleanup_err:
-                # HIGH-5 FIX: log cleanup failures instead of silently swallowing them.
-                logger.warning(f"[Upload] Failed to clean up orphaned file {storage_path}: {_cleanup_err}")
+        await storage_service.delete_file(storage_path)
+        storage_service.cleanup_local_scratch(local_scratch_path, "s3://cleanup")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to register uploaded document: {exc}",
@@ -535,18 +542,29 @@ async def delete_document(
 @router.get("/{document_id}/download")
 async def download_document(
     document_id: str,
+    presigned: bool = False,
     current_user: UserOut = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Downloads the physical file of the document.
+    Downloads the physical file of the document (local disk or Amazon S3).
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
     doc = await DocumentService.get_document_by_id(db, document_id, current_user.id)
-    if not doc or not os.path.exists(doc.storage_path):
+    if not doc or not await storage_service.async_exists(doc.storage_path):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found or file missing on disk.",
+        )
+    if presigned and is_s3_uri(doc.storage_path):
+        url = await storage_service.generate_presigned_url(doc.storage_path, filename=doc.filename)
+        if url:
+            return RedirectResponse(url=url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+    if is_s3_uri(doc.storage_path):
+        return StreamingResponse(
+            storage_service.stream_file(doc.storage_path),
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{doc.filename}"'},
         )
     return FileResponse(
         path=doc.storage_path,
@@ -580,7 +598,7 @@ async def retry_document_indexing(
             detail="Document not found or access denied.",
         )
 
-    if not os.path.exists(doc.storage_path):
+    if not await storage_service.async_exists(doc.storage_path):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Source document file is missing on server storage.",
@@ -607,14 +625,26 @@ async def retry_document_indexing(
         user_api_key = settings.GEMINI_API_KEY or None
 
     async def _retry_ingest_and_extract():
-        await ParserService.process_document_ingestion(
-            document_id=doc.id,
-            user_id=current_user.id,
-            file_path=doc.storage_path,
-            filename=doc.filename,
-            file_type=doc.file_type,
-            api_key=user_api_key,
-        )
+        suffix = f".{doc.file_type}" if doc.file_type else ""
+        try:
+            async with storage_service.materialize_file(doc.storage_path, suffix=suffix) as local_path:
+                await ParserService.process_document_ingestion(
+                    document_id=doc.id,
+                    user_id=current_user.id,
+                    file_path=local_path,
+                    filename=doc.filename,
+                    file_type=doc.file_type,
+                    api_key=user_api_key,
+                )
+        except FileNotFoundError as fnf_exc:
+            await ParserService._set_ingestion_progress(
+                doc.id,
+                stage="failed",
+                progress=None,
+                status="failed",
+                error_message=str(fnf_exc),
+            )
+            return
         # ── GraphRAG: async entity extraction (non-blocking) ──────────────────────
         if settings.GRAPHRAG_ENABLED:
             try:

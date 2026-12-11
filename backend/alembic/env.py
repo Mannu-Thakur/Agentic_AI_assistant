@@ -72,9 +72,17 @@ def run_migrations_online() -> None:
 
     """
     url = _get_sync_database_url()
+    connect_args = {}
+    ca_bundle = getattr(settings, "AWS_RDS_CA_BUNDLE", None)
+    if ca_bundle and not url.startswith("sqlite"):
+        connect_args["sslmode"] = "verify-full"
+        connect_args["sslrootcert"] = ca_bundle
+    elif ".rds.amazonaws.com" in url.lower() and "sslmode=" not in url.lower():
+        connect_args["sslmode"] = "require"
     connectable = create_engine(
         url,
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
     with connectable.connect() as connection:

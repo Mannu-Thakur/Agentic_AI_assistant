@@ -133,10 +133,48 @@ async def calculate(expression: str) -> str:
 #  Python sandbox
 # ─────────────────────────────────────────────────────────────────────────────
 
+async def _invoke_lambda_sandbox(code: str, timeout: float) -> str:
+    """Delegate sandboxed Python execution to an AWS Lambda function via IAM role."""
+    import asyncio
+    import json
+    from app.core.aws_iam import get_aws_client, is_boto3_available
+
+    if not settings.AWS_LAMBDA_SANDBOX_FUNCTION:
+        logger.error("Lambda sandbox requested without AWS_LAMBDA_SANDBOX_FUNCTION")
+        return "Code execution is unavailable: AWS_LAMBDA_SANDBOX_FUNCTION is not configured. It was not executed."
+    if not is_boto3_available():
+        logger.error("Lambda sandbox requested without boto3 installed")
+        return "Code execution is unavailable: AWS SDK is not installed. It was not executed."
+
+    def _invoke() -> dict:
+        client = get_aws_client("lambda", connect_timeout=3.0, read_timeout=timeout + 2.0, max_attempts=2)
+        response = client.invoke(
+            FunctionName=settings.AWS_LAMBDA_SANDBOX_FUNCTION,
+            InvocationType="RequestResponse",
+            Payload=json.dumps({"code": code}).encode("utf-8"),
+        )
+        if response.get("FunctionError"):
+            raise RuntimeError(f"Lambda FunctionError: {response.get('FunctionError')}")
+        raw = response["Payload"].read()
+        return json.loads(raw.decode("utf-8")) if raw else {}
+
+    try:
+        payload = await asyncio.to_thread(_invoke)
+        if payload.get("statusCode") == 422:
+            detail = payload.get("detail", "The code violates sandbox policy.")
+            return f"Sandbox policy blocked execution: {detail}"
+        output = _strip_ansi(str(payload.get("output", ""))).strip()
+        return output[:_MAX_OUTPUT_BYTES] or "[Execution completed with no output]"
+    except Exception as exc:
+        logger.error("Lambda sandbox invocation failed: %s", type(exc).__name__)
+        return "Code execution is temporarily unavailable because the Lambda sandbox could not be reached. It was not executed."
+
+
 async def python_sandbox(code: str) -> str:
     """
     Execute computation-only Python through the separate isolated sandbox
-    service.  The web process never executes user code on its own host.
+    service (HTTP sidecar or AWS Lambda microVM).  The web process never
+    executes user code on its own host.
 
     The service accepts a deliberately small Python subset (no imports,
     attributes, files, network, or reflection).  If the service is not wired,
@@ -152,13 +190,17 @@ async def python_sandbox(code: str) -> str:
             "Code execution is unavailable because this deployment has not enabled "
             "the isolated code sandbox. It was not executed."
         )
+
+    timeout = max(1.0, min(float(settings.CODE_SANDBOX_TIMEOUT_SECONDS), 30.0))
+    if getattr(settings, "SANDBOX_MODE", "http") == "lambda":
+        return await _invoke_lambda_sandbox(code, timeout)
+
     if not settings.CODE_SANDBOX_URL or not settings.SANDBOX_SHARED_SECRET:
         logger.error("Code execution requested without a configured isolated sandbox")
         return "Code execution is unavailable: the isolated sandbox is not configured. It was not executed."
 
     try:
         import httpx
-        timeout = max(1.0, min(float(settings.CODE_SANDBOX_TIMEOUT_SECONDS), 30.0))
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             response = await client.post(
                 settings.CODE_SANDBOX_URL.rstrip("/") + "/execute",

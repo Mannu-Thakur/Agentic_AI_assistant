@@ -29,6 +29,29 @@ def _is_sqlite(url: str) -> bool:
     return url.startswith("sqlite")
 
 
+def _is_rds_endpoint(url: str) -> bool:
+    return ".rds.amazonaws.com" in url.lower()
+
+
+def _strip_asyncpg_ssl_params(url: str) -> tuple[str, bool]:
+    """Remove psycopg2-style SSL query params unsupported by asyncpg and report if TLS was requested."""
+    lower = url.lower()
+    tls_requested = (
+        "sslmode=require" in lower
+        or "sslmode=verify-ca" in lower
+        or "sslmode=verify-full" in lower
+        or "ssl=require" in lower
+        or "neon.tech" in lower
+        or _is_rds_endpoint(url)
+    )
+    if "?" in url:
+        base_url, query = url.split("?", 1)
+        blocked_prefixes = ("sslmode=", "channel_binding=", "ssl=", "sslrootcert=")
+        params = [p for p in query.split("&") if p and not p.lower().startswith(blocked_prefixes)]
+        url = base_url + ("?" + "&".join(params) if params else "")
+    return url, tls_requested
+
+
 def _build_sync_engine():
     url = settings.DATABASE_URL
     if url.startswith("postgres://"):
@@ -41,12 +64,20 @@ def _build_sync_engine():
             pool_pre_ping=True,
             connect_args={"check_same_thread": False, "timeout": 30},
         )
+    connect_args = {"connect_timeout": 10}
+    ca_bundle = getattr(settings, "AWS_RDS_CA_BUNDLE", None)
+    if ca_bundle:
+        connect_args["sslmode"] = "verify-full"
+        connect_args["sslrootcert"] = ca_bundle
+    elif _is_rds_endpoint(url) and "sslmode=" not in url.lower():
+        connect_args["sslmode"] = "require"
     return create_engine(
         url,
         pool_pre_ping=True,
         pool_size=10,
         max_overflow=20,
-        connect_args={"connect_timeout": 10},
+        pool_recycle=1800,
+        connect_args=connect_args,
     )
 
 
@@ -64,14 +95,15 @@ def _build_async_engine():
     # PostgreSQL: full production pool configuration
     # For asyncpg, query params like sslmode=require or channel_binding=require
     # cause TypeError: connect() got an unexpected keyword argument 'sslmode'.
-    # asyncpg expects connect_args={"ssl": "require"}.
+    # asyncpg expects connect_args={"ssl": "require"} or an SSLContext.
+    url, tls_requested = _strip_asyncpg_ssl_params(url)
     connect_args = {}
-    if "sslmode=require" in url or "ssl=require" in url or "neon.tech" in url:
+    ca_bundle = getattr(settings, "AWS_RDS_CA_BUNDLE", None)
+    if ca_bundle:
+        import ssl
+        connect_args["ssl"] = ssl.create_default_context(cafile=ca_bundle)
+    elif tls_requested:
         connect_args["ssl"] = "require"
-    if "?" in url:
-        base_url, query = url.split("?", 1)
-        params = [p for p in query.split("&") if not p.startswith("sslmode=") and not p.startswith("channel_binding=") and not p.startswith("ssl=")]
-        url = base_url + ("?" + "&".join(params) if params else "")
 
     # Supabase Transaction Pooler (port 6543) uses PgBouncer in transaction mode
     # which does NOT support asyncpg prepared statements (even internally).

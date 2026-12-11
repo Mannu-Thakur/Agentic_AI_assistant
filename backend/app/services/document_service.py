@@ -117,12 +117,10 @@ class DocumentService:
         except Exception as e:
             logger.error(f"Failed to delete ChromaDB chunks for document {doc_id}: {str(e)}")
 
-        # 3. Clean up physical file on disk last
-        if storage_path and os.path.exists(storage_path):
-            try:
-                os.remove(storage_path)
-            except Exception as e:
-                logger.error(f"Failed to delete file {storage_path} from disk: {str(e)}")
+        # 3. Clean up physical file on disk or Amazon S3 last
+        if storage_path:
+            from app.core.storage_service import storage_service
+            await storage_service.delete_file(storage_path)
 
         # Invalidate routing signal cache so deleted filename is no longer a signal
         invalidate_user_signals(user_id)

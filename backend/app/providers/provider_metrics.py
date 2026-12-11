@@ -97,6 +97,17 @@ class ProviderMetricsCollector:
             f"[ProviderMetrics] call_success provider={provider} model={model} "
             f"latency_ms={latency_ms:.1f} tokens_in={tokens_in} tokens_out={tokens_out}"
         )
+        try:
+            from app.core.cloudwatch import emit_emf_metric
+            emit_emf_metric(
+                metrics=[
+                    ("ProviderCallSuccess", 1.0, "Count"),
+                    ("ProviderCallLatencyMs", float(round(latency_ms, 2)), "Milliseconds"),
+                ],
+                dimensions={"Provider": provider, "Model": model},
+            )
+        except Exception:
+            pass
 
     def record_call_failure(
         self,
@@ -127,6 +138,14 @@ class ProviderMetricsCollector:
             f"[ProviderMetrics] call_failure provider={provider} model={model} "
             f"error_type={error_type} status_code={status_code}"
         )
+        try:
+            from app.core.cloudwatch import emit_emf_metric
+            emit_emf_metric(
+                metrics=[("ProviderCallFailure", 1.0, "Count")],
+                dimensions={"Provider": provider, "ErrorType": error_type},
+            )
+        except Exception:
+            pass
 
     def record_retry(
         self,

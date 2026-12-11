@@ -10,6 +10,7 @@ Changes vs original:
   • Rate-limit middleware using Redis (100 req/min per IP, fails open).
 """
 
+import ipaddress
 import time
 import uuid
 import json
@@ -376,6 +377,55 @@ async def get_cache_metrics():
 #  Middleware
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _parse_trusted_cidrs() -> tuple:
+    cidrs = []
+    for raw in (settings.TRUSTED_PROXY_CIDRS or "").split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            cidrs.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return tuple(cidrs)
+
+
+def _is_trusted_proxy_ip(ip_str: str, trusted_networks: tuple) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in trusted_networks)
+
+
+def _resolve_client_ip(request: Request) -> str:
+    """Resolve the true client IP safely behind AWS ELB/ALB without allowing header spoofing."""
+    peer_ip = request.client.host if request.client else "unknown"
+    if not settings.TRUST_PROXY_HEADERS:
+        return peer_ip
+    xff = request.headers.get("x-forwarded-for", "")
+    if not xff:
+        return peer_ip
+
+    trusted_nets = _parse_trusted_cidrs()
+    if not _is_trusted_proxy_ip(peer_ip, trusted_nets):
+        return peer_ip
+
+    candidates = [part.strip() for part in xff.split(",") if part.strip()]
+    valid_ips = []
+    for candidate in candidates:
+        try:
+            ipaddress.ip_address(candidate)
+            valid_ips.append(candidate)
+        except ValueError:
+            continue
+
+    for candidate in reversed(valid_ips):
+        if not _is_trusted_proxy_ip(candidate, trusted_nets):
+            return candidate
+    return valid_ips[0] if valid_ips else peer_ip
+
+
 @app.middleware("http")
 async def request_lifecycle_middleware(request: Request, call_next):
     """
@@ -392,7 +442,7 @@ async def request_lifecycle_middleware(request: Request, call_next):
         return await call_next(request)
 
     request_id = str(uuid.uuid4())[:8]
-    client_ip  = request.client.host if request.client else "unknown"
+    client_ip  = _resolve_client_ip(request)
 
     # W3C Trace Context propagation
     traceparent = request.headers.get("traceparent")

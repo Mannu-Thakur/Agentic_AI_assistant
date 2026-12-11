@@ -581,9 +581,18 @@ async def execute_sql(
         from sqlalchemy import text
         from app.core.database import AsyncSessionLocal
         async with AsyncSessionLocal() as db:
-            # PostgreSQL's transaction-level read-only guard provides defense
-            # in depth if the SQL filter ever misses a vendor-specific write.
-            if db.bind and db.bind.dialect.name == "postgresql":
+            # Resolve dialect safely across AsyncSession and test doubles.
+            bind = getattr(db, "bind", None)
+            dialect_name = (
+                bind.dialect.name
+                if bind is not None and getattr(bind, "dialect", None) is not None
+                else await db.run_sync(lambda sync_db: sync_db.connection().dialect.name)
+            )
+            if dialect_name == "postgresql":
+                if first_word == "PRAGMA":
+                    return "Error: PRAGMA is SQLite-only; use SELECT, EXPLAIN, or WITH on PostgreSQL/RDS."
+                # PostgreSQL's transaction-level read-only guard provides defense
+                # in depth if the SQL filter ever misses a vendor-specific write.
                 await db.execute(text("SET TRANSACTION READ ONLY"))
             result = await db.execute(text(query))
             rows = result.fetchmany(max_rows + 1)

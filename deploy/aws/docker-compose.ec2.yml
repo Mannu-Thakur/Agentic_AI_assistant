@@ -1,0 +1,28 @@
+# Docker Compose override for single-node Amazon EC2 deployment.
+# Connects to managed RDS PostgreSQL, durable S3 storage, CloudWatch logs,
+# and AWS ALB proxy headers while keeping Redis, Neo4j, ChromaDB, and Sandbox intact.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f deploy/aws/docker-compose.ec2.yml --profile code-execution up -d --build
+
+services:
+  postgres:
+    profiles: ["local-postgres-disabled"]
+
+  backend:
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      DATABASE_URL: ${RDS_DATABASE_URL:?RDS_DATABASE_URL must point to Amazon RDS PostgreSQL}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_S3_BUCKET: ${AWS_S3_BUCKET:?AWS_S3_BUCKET must be configured}
+      AWS_CLOUDWATCH_METRICS_ENABLED: ${AWS_CLOUDWATCH_METRICS_ENABLED:-true}
+      TRUST_PROXY_HEADERS: "true"
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-10.0.0.0/8,172.16.0.0/12,127.0.0.1}
+      SANDBOX_MODE: ${SANDBOX_MODE:-http}
+      AWS_LAMBDA_SANDBOX_FUNCTION: ${AWS_LAMBDA_SANDBOX_FUNCTION:-}
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION:-us-east-1}
+        awslogs-group: ${AWS_CLOUDWATCH_LOG_GROUP:-/ec2/ai-assistant-backend}
+        awslogs-create-group: "true"

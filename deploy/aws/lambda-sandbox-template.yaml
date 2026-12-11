@@ -1,0 +1,48 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Omni Agentic Workspace — Isolated AWS Lambda Python Code Sandbox.
+  Deploy backend/app/aws_lambda_sandbox.py into a zero-VPC, logs-only microVM.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: ai-assistant-workspace
+  CodeS3Bucket:
+    Type: String
+    Description: S3 bucket containing zipped backend/app/aws_lambda_sandbox.py
+  CodeS3Key:
+    Type: String
+    Default: lambda/aws_lambda_sandbox.zip
+
+Resources:
+  LambdaSandboxRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  PythonSandboxFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-python-sandbox"
+      Runtime: python3.11
+      Handler: aws_lambda_sandbox.lambda_handler
+      Role: !GetAtt LambdaSandboxRole.Arn
+      MemorySize: 128
+      Timeout: 5
+      Code:
+        S3Bucket: !Ref CodeS3Bucket
+        S3Key: !Ref CodeS3Key
+
+Outputs:
+  SandboxFunctionName:
+    Value: !Ref PythonSandboxFunction
+  SandboxFunctionArn:
+    Value: !GetAtt PythonSandboxFunction.Arn
