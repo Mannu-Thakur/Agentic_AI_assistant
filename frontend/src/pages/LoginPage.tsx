@@ -1,8 +1,14 @@
-import { useState, useId } from 'react';
+import { useState, useId, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { apiRequest } from '../services/api';
 import { useAuthStore } from '../store/authStore';
-import { AlertCircle, Eye, EyeOff, Loader2, RefreshCw } from 'lucide-react';
+import {
+  discoverSSOByEmail,
+  fetchPublicSSOProviders,
+  PublicSSOProvider,
+  startOIDCLogin,
+} from '../services/ssoApi';
+import { AlertCircle, Building2, Eye, EyeOff, KeyRound, Loader2, RefreshCw } from 'lucide-react';
 
 export default function LoginPage() {
   const [isLogin, setIsLogin] = useState<boolean>(true);
@@ -14,10 +20,19 @@ export default function LoginPage() {
   
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
-  const [oauthLoading, setOauthLoading] = useState<'google' | 'github' | null>(null);
+  const [oauthLoading, setOauthLoading] = useState<string | null>(null);
+  const [ssoOpen, setSsoOpen] = useState<boolean>(false);
+  const [ssoEmail, setSsoEmail] = useState<string>('');
+  const [ssoProviders, setSsoProviders] = useState<PublicSSOProvider[]>([]);
 
   const loginStore = useAuthStore((state) => state.login);
   const navigate = useNavigate();
+
+  useEffect(() => {
+    fetchPublicSSOProviders()
+      .then((list) => setSsoProviders(Array.isArray(list) ? list : []))
+      .catch(() => setSsoProviders([]));
+  }, []);
 
   const emailId = useId();
   const passwordId = useId();
@@ -105,6 +120,54 @@ export default function LoginPage() {
         setError(err.message || `Unable to connect to ${provider} authentication provider.`);
         setOauthLoading(null);
       });
+  };
+
+  const handleOidcLogin = async (providerSlug: string, loginHint?: string) => {
+    setOauthLoading(`oidc:${providerSlug}`);
+    setError(null);
+    try {
+      const currentOrigin = window.location.origin;
+      const redirectUri = `${currentOrigin}/auth/oidc/${providerSlug}/callback`;
+      const res = await startOIDCLogin(providerSlug, redirectUri, loginHint);
+      if (res.url) {
+        window.location.href = res.url;
+      } else {
+        setError(`Failed to start SSO login with ${providerSlug}.`);
+        setOauthLoading(null);
+      }
+    } catch (err: any) {
+      setError(err.message || `Unable to start SSO login with ${providerSlug}.`);
+      setOauthLoading(null);
+    }
+  };
+
+  const handleSsoDiscover = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedEmail = ssoEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+      setError('Please enter your valid work email address for SSO discovery.');
+      return;
+    }
+    setOauthLoading('sso-discover');
+    setError(null);
+    try {
+      const result = await discoverSSOByEmail(cleanedEmail);
+      if (result.found && result.provider) {
+        await handleOidcLogin(result.provider.slug, result.login_hint || cleanedEmail);
+      } else if (ssoProviders.length === 1) {
+        await handleOidcLogin(ssoProviders[0].slug, cleanedEmail);
+      } else {
+        setError(
+          ssoProviders.length === 0
+            ? 'No Enterprise SSO provider is configured yet. Sign in with Google, GitHub, or email/password, or configure OIDC in Settings.'
+            : 'No SSO provider is mapped to that email domain. Select a provider below.'
+        );
+        setOauthLoading(null);
+      }
+    } catch (err: any) {
+      setError(err.message || 'SSO domain discovery failed.');
+      setOauthLoading(null);
+    }
   };
 
   return (
@@ -199,7 +262,84 @@ export default function LoginPage() {
               </svg>
             )}
           </button>
+
+          {/* Enterprise OIDC / SSO Toggle Button */}
+          <button
+            type="button"
+            onClick={() => {
+              setSsoOpen((v) => !v);
+              setError(null);
+            }}
+            disabled={loading || oauthLoading !== null}
+            title="Continue with Enterprise SSO (OpenID Connect)"
+            className={`h-10 px-3.5 rounded-full border text-xs font-medium flex items-center gap-1.5 transition-all duration-150 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-1 focus:ring-blue-500/40 ${
+              ssoOpen
+                ? 'border-blue-500/50 bg-blue-500/15 text-blue-300'
+                : 'border-white/10 bg-[#272a33] hover:bg-[#313540] text-white'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            <span>SSO</span>
+          </button>
         </div>
+
+        {/* Collapsible Enterprise OIDC / SSO Discovery Panel */}
+        {ssoOpen && (
+          <div className="mt-2 mb-3 p-3 rounded-xl border border-white/10 bg-[#1c1f26] space-y-2.5 animate-in fade-in-0 duration-150">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-gray-200 flex items-center gap-1.5">
+                <Building2 className="w-3.5 h-3.5 text-blue-400" />
+                Enterprise SSO (OpenID Connect)
+              </span>
+              <span className="text-[10px] text-gray-400">PKCE · JWKS</span>
+            </div>
+
+            <form onSubmit={handleSsoDiscover} className="flex gap-2">
+              <input
+                type="email"
+                value={ssoEmail}
+                onChange={(e) => setSsoEmail(e.target.value)}
+                placeholder="Work email (e.g. you@company.com)"
+                disabled={loading || oauthLoading !== null}
+                className="flex-1 h-9 bg-[#272a33] border border-white/10 rounded-lg px-2.5 text-xs text-white placeholder:text-gray-500 focus:outline-none focus:border-blue-500"
+              />
+              <button
+                type="submit"
+                disabled={loading || oauthLoading !== null}
+                className="h-9 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 flex items-center gap-1.5"
+              >
+                {oauthLoading === 'sso-discover' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Continue</span>
+              </button>
+            </form>
+
+            {ssoProviders.length > 0 ? (
+              <div className="space-y-1.5 pt-1">
+                {ssoProviders.map((prov) => (
+                  <button
+                    key={prov.slug}
+                    type="button"
+                    onClick={() => handleOidcLogin(prov.slug, ssoEmail.trim() || undefined)}
+                    disabled={loading || oauthLoading !== null}
+                    className="w-full h-9 flex items-center justify-center gap-2 px-3 rounded-lg border border-white/10 bg-[#272a33] hover:bg-[#313540] text-white text-xs font-medium transition-colors disabled:opacity-50"
+                  >
+                    {oauthLoading === `oidc:${prov.slug}` ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-gray-300" />
+                    ) : (
+                      <KeyRound className="w-3.5 h-3.5 text-blue-400" />
+                    )}
+                    <span>Sign in with {prov.display_name}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-gray-400 leading-relaxed">
+                No OIDC provider configured yet. Set <code className="text-gray-300">OIDC_ISSUER_URL</code> in{' '}
+                <code className="text-gray-300">.env</code> or add one as an admin in Settings → Account &amp; Security.
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Styled Divider */}

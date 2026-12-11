@@ -8,6 +8,7 @@ import { useChatStore, getChatTimestamp } from '../store/chatStore';
 import { useUIStore } from '../store/uiStore';
 import { useAuthStore } from '../store/authStore';
 import { apiRequest, BASE_URL } from '../services/api';
+import { performLogout } from '../services/ssoApi';
 import { uploadAndIndexDocument } from '../services/documentApi';
 import { ProviderKeyManager } from '../services/providerKeyManager';
 import Logo from '../components/ui/Logo';
@@ -1139,7 +1140,7 @@ export default function ChatPage() {
   const setKeysLoading = useChatStore((s) => s.setKeysLoading);
 
   const { developerMode, toggleDeveloperMode, language } = useUIStore();
-  const { token, user, logout } = useAuthStore();
+  const { token, user } = useAuthStore();
   const firstName = user?.full_name?.trim().split(/\s+/)[0] || user?.email?.split('@')[0] || '';
   const greeting   = getTimeGreeting(firstName);
   const userInitial = user?.full_name
@@ -3260,7 +3261,7 @@ export default function ChatPage() {
                   </button>
                   <div className="my-1 border-t border-border/60" />
                   <button
-                    onClick={() => { logout(); navigate('/login'); setShowUserMenu(false); }}
+                    onClick={() => { setShowUserMenu(false); void performLogout(navigate); }}
                     className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 transition-all duration-150"
                   >
                     <LogOut className="w-4 h-4 text-rose-400" />

@@ -73,6 +73,10 @@ export const router = createBrowserRouter([
     element: <OAuthCallbackPage provider="github" />,
   },
   {
+    path: '/auth/oidc/:provider/callback',
+    element: <OAuthCallbackPage mode="oidc" />,
+  },
+  {
     path: '/',
     element: (
       <ProtectedRoute>

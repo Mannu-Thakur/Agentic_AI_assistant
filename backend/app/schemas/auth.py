@@ -40,6 +40,8 @@ class Token(BaseModel):
     expires_in: int
     refresh_token: Optional[str] = None
     user: Optional[UserOut] = None
+    auth_method: Optional[str] = None
+    sso_provider: Optional[str] = None
 
 class UserPreferenceOut(BaseModel):
     default_model: Optional[str] = None

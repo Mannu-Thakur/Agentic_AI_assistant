@@ -210,7 +210,7 @@ class Settings(BaseSettings):
     # Vector DB
     VECTOR_DB_DIR: str = "./vector_db"   # deployment-specific; falls back if unwritable
 
-    # OAuth
+    # OAuth & Enterprise OIDC / SSO
     GOOGLE_CLIENT_ID: Optional[str] = None
     GOOGLE_CLIENT_SECRET: Optional[str] = None
     GITHUB_CLIENT_ID: Optional[str] = None
@@ -218,6 +218,41 @@ class Settings(BaseSettings):
     GOOGLE_REDIRECT_URI: str = "http://localhost:5173/auth/google/callback"
     GITHUB_REDIRECT_URI: str = "http://localhost:5173/auth/github/callback"
     ENABLE_MOCK_OAUTH: bool = False
+
+    # Generic OpenID Connect (OIDC) / Enterprise SSO (env-configured provider)
+    OIDC_PROVIDER_SLUG: str = "sso"
+    OIDC_PROVIDER_NAME: Optional[str] = None
+    OIDC_ISSUER_URL: Optional[str] = None
+    OIDC_CLIENT_ID: Optional[str] = None
+    OIDC_CLIENT_SECRET: Optional[str] = None
+    OIDC_SCOPES: str = "openid profile email"
+    OIDC_REDIRECT_URI: str = "http://localhost:5173/auth/oidc/sso/callback"
+    OIDC_ALLOWED_EMAIL_DOMAINS: Union[List[str], str] = []
+    OIDC_ROLE_CLAIM: str = "groups"
+    OIDC_ADMIN_GROUPS: Union[List[str], str] = ["admin", "admins"]
+    OIDC_MODERATOR_GROUPS: Union[List[str], str] = ["moderator", "moderators"]
+    OIDC_AUTO_PROVISION: bool = True
+    ALLOW_INSECURE_OIDC_IN_DEVELOPMENT: bool = True
+
+    @field_validator(
+        "OIDC_ALLOWED_EMAIL_DOMAINS",
+        "OIDC_ADMIN_GROUPS",
+        "OIDC_MODERATOR_GROUPS",
+        mode="before",
+    )
+    @classmethod
+    def _parse_oidc_string_list(cls, v: Any) -> List[str]:
+        if isinstance(v, str):
+            v = v.strip()
+            if not v:
+                return []
+            if v.startswith("[") and v.endswith("]"):
+                try:
+                    return [str(x).strip() for x in json.loads(v) if str(x).strip()]
+                except Exception:
+                    pass
+            return [item.strip() for item in v.split(",") if item.strip()]
+        return v or []
 
     # File upload constraints
     MAX_UPLOAD_SIZE_MB: int = 20

@@ -283,29 +283,44 @@ async def get_me(current_user: UserOut = Depends(get_current_user)):
 async def logout(
     request: Request,
     response: Response,
+    post_logout_redirect_uri: Optional[str] = None,
     db: AsyncSession = Depends(get_db)
 ):
-    """Logs out the current user, blacklisting both access and refresh tokens."""
+    """Logs out the current user, blacklisting both access and refresh tokens, and returns OIDC logout URL if active."""
+    if post_logout_redirect_uri and not is_safe_redirect_url(post_logout_redirect_uri):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The post_logout_redirect_uri is not whitelisted. Open redirect blocked.",
+        )
+
     auth_header = request.headers.get("Authorization")
     refresh_token = request.cookies.get("refresh_token")
-    
+
     user_id = None
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header.split(" ")[1]
         user_id = verify_token(token, "access")
-        from app.core.security import blacklist_token
         await blacklist_token(token, settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60)
-        
+
     if refresh_token:
-        from app.core.security import blacklist_token
+        if not user_id:
+            user_id = verify_token(refresh_token, "refresh")
         await blacklist_token(refresh_token, settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600)
 
-    from app.services.audit_service import AuditService
+    idp_logout_url = None
+    if user_id:
+        from app.services.oidc_service import OIDCService
+        fallback_redirect = post_logout_redirect_uri or f"{settings.FRONTEND_URL.rstrip('/')}/login"
+        idp_logout_url = await OIDCService.consume_logout_url(
+            user_id,
+            post_logout_redirect_uri=fallback_redirect,
+        )
+
     client_ip = request.client.host if request.client else "unknown"
-    await AuditService.log_event(db, user_id, "logout", {}, client_ip, commit=True)
+    await AuditService.log_event(db, user_id, "logout", {"idp_logout": bool(idp_logout_url)}, client_ip, commit=True)
 
     _clear_refresh_cookie(response, request)
-    return {"detail": "Successfully logged out."}
+    return {"detail": "Successfully logged out.", "idp_logout_url": idp_logout_url}
 
 @router.get("/oauth/google")
 async def google_login(redirect_uri: Optional[str] = None):
@@ -422,19 +437,30 @@ async def google_callback(
                     )
                 token_json = token_res.json()
                 google_access_token = token_json.get("access_token")  # FIX-5: distinct name
+                google_id_token = token_json.get("id_token")
 
-                # Fetch user profile
-                profile_url = "https://www.googleapis.com/oauth2/v3/userinfo"
-                profile_res = await google_client.get(
-                    profile_url,
-                    headers={"Authorization": f"Bearer {google_access_token}"}
-                )
-                if profile_res.status_code != 200:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"Failed to fetch Google profile info: {profile_res.text}"
+                if google_id_token:
+                    from app.services.oidc_service import OIDCService
+                    profile = await OIDCService.verify_id_token(
+                        google_id_token,
+                        issuer="https://accounts.google.com",
+                        client_id=settings.GOOGLE_CLIENT_ID,
+                        jwks_uri="https://www.googleapis.com/oauth2/v3/certs",
+                        expected_nonce=None,
                     )
-                profile = profile_res.json()
+                else:
+                    # Fetch user profile
+                    profile_url = "https://www.googleapis.com/oauth2/v3/userinfo"
+                    profile_res = await google_client.get(
+                        profile_url,
+                        headers={"Authorization": f"Bearer {google_access_token}"}
+                    )
+                    if profile_res.status_code != 200:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Failed to fetch Google profile info: {profile_res.text}"
+                        )
+                    profile = profile_res.json()
             except httpx.TimeoutException:
                 raise HTTPException(
                     status_code=status.HTTP_504_GATEWAY_TIMEOUT,

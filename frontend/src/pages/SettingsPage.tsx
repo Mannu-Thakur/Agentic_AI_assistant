@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import { apiRequest, apiRequestWithWakeup, BASE_URL } from '../services/api';
 import { ProviderKeyManager } from '../services/providerKeyManager';
+import { performLogout } from '../services/ssoApi';
+import { SsoAccountSection } from '../components/auth/SsoAccountSection';
 
 // -------------------------------------------------------------
 // Types & Constants
@@ -1290,7 +1292,7 @@ export default function SettingsPage() {
     developerMode, toggleDeveloperMode,
     compactMode, setCompactMode,
   } = useUIStore();
-  const { user, logout } = useAuthStore();
+  const { user } = useAuthStore();
   const {
     activeModel, setActiveModel,
     setChats, setActiveChatId, setMessages, chats,
@@ -1832,9 +1834,8 @@ export default function SettingsPage() {
   }, [chats]);
 
   const handleLogout = useCallback(() => {
-    logout();
-    navigate('/login');
-  }, [logout, navigate]);
+    void performLogout(navigate);
+  }, [navigate]);
 
   const handleManualRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -3228,6 +3229,8 @@ export default function SettingsPage() {
                     <span className="text-xs text-foreground-2 font-semibold">{user?.email}</span>
                   </SettingRow>
                 </SectionCard>
+
+                <SsoAccountSection addToast={addToast} />
 
                 <SectionCard title="Data Management">
                   <SettingRow label="Export Workspace Data" desc="Download all your chat history as a JSON file.">

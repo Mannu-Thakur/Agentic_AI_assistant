@@ -26,7 +26,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
-from app.api import auth, chat, documents, memories, api_keys, admin, mcp_servers, metrics as metrics_router, evaluation as evaluation_router, tool_approvals
+from app.api import auth, chat, documents, memories, api_keys, admin, mcp_servers, sso, metrics as metrics_router, evaluation as evaluation_router, tool_approvals
 from app.api import proactive as proactive_router
 
 from app.api import health as health_router
@@ -318,6 +318,8 @@ from app.api import preferences
 from app.resume.routes import router as resume_router
 
 app.include_router(auth.router,        prefix=settings.API_V1_STR)
+app.include_router(sso.router,         prefix=settings.API_V1_STR)
+app.include_router(sso.admin_router,   prefix=settings.API_V1_STR)
 app.include_router(chat.router,        prefix=settings.API_V1_STR)
 app.include_router(documents.router,   prefix=settings.API_V1_STR)
 app.include_router(memories.router,    prefix=settings.API_V1_STR)

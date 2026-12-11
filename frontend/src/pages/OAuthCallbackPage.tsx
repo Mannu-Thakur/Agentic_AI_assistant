@@ -1,21 +1,34 @@
 import { useEffect, useState, useRef } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { apiRequest } from '../services/api';
 import { useAuthStore } from '../store/authStore';
 import { Loader2, AlertCircle } from 'lucide-react';
 
-export default function OAuthCallbackPage({ provider }: { provider: 'google' | 'github' }) {
+export default function OAuthCallbackPage({
+  provider,
+  mode = 'oauth',
+}: {
+  provider?: 'google' | 'github' | string;
+  mode?: 'oauth' | 'oidc';
+}) {
   const [searchParams] = useSearchParams();
+  const { provider: routeProvider } = useParams<{ provider?: string }>();
+  const activeProvider = (provider || routeProvider || '').trim().toLowerCase();
   const [error, setError] = useState<string | null>(null);
   const loginStore = useAuthStore((state) => state.login);
   const navigate = useNavigate();
   const exchangeInitiated = useRef(false);
 
   useEffect(() => {
+    if (!activeProvider) {
+      setError('Authentication provider is missing from callback route.');
+      return;
+    }
+
     // Check if provider returned an explicit error parameter
     const errorParam = searchParams.get('error_description') || searchParams.get('error');
     if (errorParam) {
-      setError(`${provider.toUpperCase()} authentication error: ${errorParam}`);
+      setError(`${activeProvider.toUpperCase()} authentication error: ${errorParam}`);
       return;
     }
 
@@ -34,18 +47,26 @@ export default function OAuthCallbackPage({ provider }: { provider: 'google' | '
 
     async function exchangeCode() {
       try {
-        // Build the same redirect_uri that was used during OAuth initiation
+        // Build the same redirect_uri that was used during OAuth / OIDC initiation
         const currentOrigin = window.location.origin;
-        const redirectUri = encodeURIComponent(`${currentOrigin}/auth/${provider}/callback`);
+        const callbackPath =
+          mode === 'oidc'
+            ? `/auth/oidc/${activeProvider}/callback`
+            : `/auth/${activeProvider}/callback`;
+        const redirectUri = encodeURIComponent(`${currentOrigin}${callbackPath}`);
         const encodedCode = encodeURIComponent(code!);
         const encodedState = state ? encodeURIComponent(state) : '';
 
-        // Exchange authorization code for access token on backend
-        let callbackUrl = `/auth/oauth/${provider}/callback?code=${encodedCode}&redirect_uri=${redirectUri}`;
+        // Exchange authorization code on backend
+        const apiPath =
+          mode === 'oidc'
+            ? `/auth/oidc/${activeProvider}/callback`
+            : `/auth/oauth/${activeProvider}/callback`;
+        let callbackUrl = `${apiPath}?code=${encodedCode}&redirect_uri=${redirectUri}`;
         if (encodedState) {
           callbackUrl += `&state=${encodedState}`;
         }
-        
+
         const data = await apiRequest(
           callbackUrl,
           { method: 'GET' }
@@ -58,17 +79,17 @@ export default function OAuthCallbackPage({ provider }: { provider: 'google' | '
             headers: { Authorization: `Bearer ${data.access_token}` }
           });
         }
-        
-        // Save auth details in store (remember by default for OAuth)
+
+        // Save auth details in store (remember by default for OAuth/OIDC)
         loginStore(data.access_token, user, true, data.expires_in, data.refresh_token);
         navigate('/');
       } catch (err: any) {
-        setError(err.message || 'OAuth exchange failed.');
+        setError(err.message || `${mode === 'oidc' ? 'OIDC SSO' : 'OAuth'} exchange failed.`);
       }
     }
 
     exchangeCode();
-  }, [searchParams, provider, loginStore, navigate]);
+  }, [searchParams, activeProvider, mode, loginStore, navigate]);
 
   return (
     <div className="min-h-screen bg-[#000000] text-foreground flex flex-col items-center justify-center p-6">
@@ -80,7 +101,11 @@ export default function OAuthCallbackPage({ provider }: { provider: 'google' | '
             </div>
             <div>
               <h3 className="text-lg font-semibold capitalize">Completing Sign-In</h3>
-              <p className="text-xs text-muted-foreground mt-1">Exchanging authorization details with {provider}...</p>
+              <p className="text-xs text-muted-foreground mt-1">
+                {mode === 'oidc'
+                  ? `Verifying OpenID Connect token with ${activeProvider}...`
+                  : `Exchanging authorization details with ${activeProvider}...`}
+              </p>
             </div>
           </>
         ) : (
@@ -89,7 +114,9 @@ export default function OAuthCallbackPage({ provider }: { provider: 'google' | '
               <AlertCircle className="w-6 h-6" />
             </div>
             <div>
-              <h3 className="text-lg font-semibold text-red-400">OAuth Sign-In Failed</h3>
+              <h3 className="text-lg font-semibold text-red-400">
+                {mode === 'oidc' ? 'Enterprise SSO Sign-In Failed' : 'OAuth Sign-In Failed'}
+              </h3>
               <p className="text-xs text-muted-foreground mt-1">{error}</p>
             </div>
             <button
