@@ -60,6 +60,9 @@ async def translate_endpoint(
     if result.startswith("Error:"):
         raise HTTPException(status_code=422, detail=result)
 
+    from app.core.guardrails import redact_sensitive_output
+    result = redact_sensitive_output(result)
+
     return TranslateResponse(
         result=result,
         target_language=body.target_language,

@@ -268,6 +268,23 @@ class Settings(BaseSettings):
     # Malware scan (ClamAV integration)
     CLAMAV_HOST: Optional[str] = None
     CLAMAV_PORT: int = 3310
+    CLAMAV_FAIL_CLOSED: bool = False
+
+    # Guardrails & Content Safety
+    ENABLE_GUARDRAILS: bool = True
+    ENABLE_PII_REDACTION: bool = True
+
+    # Agent Harnessing & Resource Budgets
+    AGENT_RECURSION_LIMIT: int = 40
+    AGENT_MAX_TOTAL_SECONDS: float = 180.0
+    AGENT_MAX_TOOL_CYCLES: int = 4
+    AGENT_MAX_REFLECTION_ITERATIONS: int = 1
+    AGENT_MAX_COST_USD_PER_REQUEST: float = 0.0   # 0 = track only
+    AGENT_MAX_TOKENS_PER_REQUEST: int = 0         # 0 = track only
+    MISSION_AGENT_TIMEOUT_SECONDS: float = 60.0
+    MISSION_AGENT_MAX_RETRIES: int = 1
+    MISSION_MAX_PARALLEL_AGENTS: int = 5
+    MISSION_TOTAL_TIMEOUT_SECONDS: float = 180.0
 
     # Email / SMTP (leave blank to use console-mode dev fallback)
     # NOTE: For Gmail SMTP, SMTP_FROM_EMAIL must match SMTP_USER (your Gmail address).

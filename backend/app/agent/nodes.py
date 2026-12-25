@@ -2661,7 +2661,8 @@ async def execute_web_search_node(
 
             _sq_results = await unified_web_search(_sq_clean, req_api_keys)
             if _sq_results:
-                _sq_text = format_for_llm(_sq_results)
+                from app.core.guardrails import sanitize_external_content
+                _sq_text = sanitize_external_content(format_for_llm(_sq_results))
                 _sq_src_docs = format_as_source_documents(_sq_results)
                 combined_web_text_parts.append(f"### Search results for: {_sq_clean}\n{_sq_text}")
                 for _sd in _sq_src_docs:
@@ -3224,9 +3225,10 @@ async def retrieve_context_node(
                     # Add formatted graph context as a special chunk
                     graph_text = format_graph_context_for_llm(graph_evidence)
                     if graph_text:
+                        from app.core.guardrails import sanitize_external_content
                         retrieved_items.append({
                             "type": "graph_evidence",
-                            "content": graph_text,
+                            "content": sanitize_external_content(graph_text),
                             "source": "knowledge_graph",
                             "confidence": 0.85,
                             "filename": "Knowledge Graph",
@@ -3364,7 +3366,8 @@ async def grade_documents_node(
 
                         _sq_results = await unified_web_search(_sq_clean, req_api_keys)
                         if _sq_results:
-                            _sq_text = format_for_llm(_sq_results)
+                            from app.core.guardrails import sanitize_external_content
+                            _sq_text = sanitize_external_content(format_for_llm(_sq_results))
                             _sq_src_docs = format_as_source_documents(_sq_results)
                             # Prefix the web text with the sub-question so the LLM knows which answer belongs where
                             combined_web_text_parts.append(f"### Search results for: {_sq_clean}\n{_sq_text}")
@@ -3571,7 +3574,8 @@ async def grade_documents_node(
 
                 _sq_results = await unified_web_search(_sq_clean, req_api_keys)
                 if _sq_results:
-                    _sq_text = format_for_llm(_sq_results)
+                    from app.core.guardrails import sanitize_external_content
+                    _sq_text = sanitize_external_content(format_for_llm(_sq_results))
                     _sq_src_docs = format_as_source_documents(_sq_results)
                     all_combined_text_parts.append(f"### Search results for: {_sq_clean}\n{_sq_text}")
                     for _sd in _sq_src_docs:
@@ -3718,9 +3722,40 @@ class StreamingSanitizer:
         re.compile(r"\[System Context\]\s*", re.IGNORECASE | re.DOTALL),
     ]
 
+    _CREDENTIAL_TAIL_RE = re.compile(
+        r"(?<![A-Za-z0-9_])(?:AIza|sk-|gsk_|tvly-|AKIA|github_pat_|gh[pousr]_|xox[baprs]-|ya29\.|Bearer\s+)[^\s\"'`,;)\]]*$"
+    )
+    _DB_URI_TAIL_RE = re.compile(
+        r"\b(?i:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s/@]+$"
+    )
+    _CARD_TAIL_RE = re.compile(r"(?<!\d)(?:\d[ -]?){4,19}$")
+    _SSN_TAIL_RE = re.compile(r"(?<!\d)\d{3}-\d{1,2}(?:-\d{0,3})?$")
+    _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*", re.IGNORECASE)
+    _PEM_COMPLETE_RE = re.compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        re.IGNORECASE,
+    )
+    _PEM_END_RE = re.compile(
+        r"-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        re.IGNORECASE,
+    )
+    _SECRET_DELIM_RE = re.compile(r"[\s\"'`,;)\]]")
+    _TOKEN_STREAM_PREFIXES = frozenset({
+        "aiza", "sk-", "sk-ant-", "sk-or-", "gsk_", "tvly-",
+        "akia", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+        "ya29.", "bearer ", "postgres://", "postgresql://",
+        "mysql://", "mongodb://", "mongodb+srv://", "redis://",
+    })
+    _MAX_SECRET_HOLD = 4096
+    _MAX_PEM_HOLD = 16384
+
     def __init__(self, internal_names: List[str]):
         self.internal_names = internal_names or []
         self.buffer = ""
+        self._swallowing_secret = False
+        self._swallowing_pem = False
+        self._pem_swallow_tail = ""
         self.block_prefixes = [
             "calling tools:", "calling tool:", "i used the", "i called the",
             "i executed the", "i ran the", "tool output:", "tool result:",
@@ -3732,42 +3767,139 @@ class StreamingSanitizer:
         ]
 
     def feed(self, chunk: str) -> str:
+        if self._swallowing_pem:
+            combined = self._pem_swallow_tail + chunk
+            end_match = self._PEM_END_RE.search(combined)
+            if not end_match:
+                self._pem_swallow_tail = combined[-64:]
+                return ""
+            self._swallowing_pem = False
+            self._pem_swallow_tail = ""
+            chunk = combined[end_match.end():]
+            if not chunk:
+                return ""
+
+        if self._swallowing_secret:
+            delim = self._SECRET_DELIM_RE.search(chunk)
+            if not delim:
+                return ""
+            self._swallowing_secret = False
+            chunk = chunk[delim.start():]
+
         self.buffer += chunk
 
         # 1. Clean completed forbidden patterns or raw tool-call JSON
         for pattern in self._PHRASES_TO_REDACT:
             self.buffer = pattern.sub("", self.buffer)
 
-        # Redact exact internal names
+        # Redact exact internal names and remote MCP tool identifiers
         for pattern in self._compiled_name_patterns:
             self.buffer = pattern.sub("", self.buffer)
+        self.buffer = _REMOTE_TOOL_LEAK_PATTERN.sub("", self.buffer)
 
-        # 2. Check if the end of the buffer might be an incomplete match of a forbidden term
-        lower_buf = self.buffer.lower()
+        # Redact any completed PEM private keys before checking for unclosed ones
+        self.buffer = self._PEM_COMPLETE_RE.sub("[REDACTED_PRIVATE_KEY]", self.buffer)
+
+        try:
+            from app.core.guardrails import SENSITIVE_STREAM_PREFIXES, redact_sensitive_output
+        except Exception:
+            SENSITIVE_STREAM_PREFIXES = ()
+            redact_sensitive_output = lambda s: s  # noqa: E731
+
+        # 2. Hold back any incomplete PEM private key, credential, DB URI, SSN, or card
+        # candidate BEFORE running redact_sensitive_output so split tails cannot leak.
+        hold_start = len(self.buffer)
+
+        for pem_match in self._PEM_BEGIN_RE.finditer(self.buffer):
+            header_end = self.buffer.find("-----", pem_match.start() + 10)
+            if header_end == -1:
+                if len(self.buffer) - pem_match.start() <= 128:
+                    hold_start = min(hold_start, pem_match.start())
+                    break
+            else:
+                header = self.buffer[pem_match.start():header_end + 5].upper()
+                if "PRIVATE KEY" in header:
+                    if len(self.buffer) - pem_match.start() > self._MAX_PEM_HOLD:
+                        self._swallowing_pem = True
+                        self._pem_swallow_tail = self.buffer[-64:]
+                        self.buffer = self.buffer[:pem_match.start()] + "[REDACTED_PRIVATE_KEY]"
+                        hold_start = len(self.buffer)
+                    else:
+                        hold_start = min(hold_start, pem_match.start())
+                    break
+
+        cred_match = self._CREDENTIAL_TAIL_RE.search(self.buffer)
+        if cred_match and cred_match.start() < hold_start:
+            if len(self.buffer) - cred_match.start() > self._MAX_SECRET_HOLD:
+                self._swallowing_secret = True
+                self.buffer = self.buffer[:cred_match.start()] + "[REDACTED_API_KEY]"
+                hold_start = len(self.buffer)
+            else:
+                hold_start = min(hold_start, cred_match.start())
+
+        db_match = self._DB_URI_TAIL_RE.search(self.buffer)
+        if db_match and db_match.start() < hold_start and len(self.buffer) - db_match.start() <= 512:
+            hold_start = min(hold_start, db_match.start())
+
+        if hold_start == len(self.buffer):
+            ssn_match = self._SSN_TAIL_RE.search(self.buffer)
+            if ssn_match:
+                hold_start = min(hold_start, ssn_match.start())
+
+        if hold_start == len(self.buffer):
+            card_match = self._CARD_TAIL_RE.search(self.buffer)
+            if card_match:
+                cand = card_match.group(0)
+                digits = sum(1 for ch in cand if ch.isdigit())
+                if digits >= 6 or (digits >= 4 and cand[-1] in " -"):
+                    hold_start = min(hold_start, card_match.start())
+
+        head = self.buffer[:hold_start]
+        tail = self.buffer[hold_start:]
+
+        # Redact completed secrets & high-confidence PII only on the non-held head
+        if head:
+            head = redact_sensitive_output(head)
+
+        # 3. Check if the end of head might be an incomplete forbidden term
+        # or sensitive credential prefix split across SSE chunks.
+        lower_head = head.lower()
         hold_len = 0
-        all_match_targets = self.internal_names + self.block_prefixes
+        all_match_targets = self.internal_names + self.block_prefixes + list(SENSITIVE_STREAM_PREFIXES)
         for target in all_match_targets:
-            for l in range(1, min(len(lower_buf), len(target)) + 1):
-                suffix = lower_buf[-l:]
+            require_boundary = target in self._TOKEN_STREAM_PREFIXES
+            for l in range(1, min(len(lower_head), len(target)) + 1):
+                suffix = lower_head[-l:]
                 if target.startswith(suffix):
+                    if require_boundary:
+                        start_idx = len(lower_head) - l
+                        if start_idx > 0 and (head[start_idx - 1].isalnum() or head[start_idx - 1] == "_"):
+                            continue
                     hold_len = max(hold_len, l)
 
         if hold_len > 0:
-            to_yield = self.buffer[:-hold_len]
-            self.buffer = self.buffer[-hold_len:]
+            to_yield = head[:-hold_len]
+            self.buffer = head[-hold_len:] + tail
             return to_yield
-        else:
-            to_yield = self.buffer
-            self.buffer = ""
-            return to_yield
+        self.buffer = tail
+        return head
 
     def flush(self) -> str:
+        self._swallowing_secret = False
+        self._swallowing_pem = False
+        self._pem_swallow_tail = ""
         final_text = self.buffer
         self.buffer = ""
         for pattern in self._PHRASES_TO_REDACT:
             final_text = pattern.sub("", final_text)
         for pattern in self._compiled_name_patterns:
             final_text = pattern.sub("", final_text)
+        final_text = _REMOTE_TOOL_LEAK_PATTERN.sub("", final_text)
+        try:
+            from app.core.guardrails import redact_sensitive_output
+            final_text = redact_sensitive_output(final_text)
+        except Exception:
+            pass
         return final_text
 
 
@@ -3914,6 +4046,8 @@ async def generate_response_node(
             logger.info(f"generate_response_node: '{model}' is not vision-capable — executing local multi-engine OCR (EasyOCR / Tesseract)")
             ocr_text = _perform_local_ocr_on_images(images)
             if ocr_text:
+                from app.core.guardrails import sanitize_external_content
+                ocr_text = sanitize_external_content(ocr_text)
                 ocr_note = f"*(Selected model has no vision capability. Extracted text using Local OCR — processing with **{model}**)*\n\n"
                 if on_token:
                     try:
@@ -4546,6 +4680,8 @@ async def generate_response_node(
         logger.info("[Vision Fallback] All vision attempts failed. Attempting Tesseract OCR rescue...")
         ocr_text = _perform_tesseract_ocr_on_images(images)
         if ocr_text:
+            from app.core.guardrails import sanitize_external_content
+            ocr_text = sanitize_external_content(ocr_text)
             ocr_rescue_note = "*(Vision processing failed. Extracted text using local OCR — attempting text-model structured reconstruction...)*\n\n"
             # ── Inject enriched OCR rescue prompt so text-only models output
             # structured Markdown with Mermaid diagrams and tables.
@@ -4822,6 +4958,7 @@ async def generate_response_node(
             except Exception:
                 pass
 
+        friendly_msg = _sanitize_response(friendly_msg)
         if on_token and not full_response:
             try:
                 await on_token(friendly_msg)
@@ -4887,41 +5024,74 @@ async def generate_response_node(
         and (provider_used_final != primary_prov_name or model_used_final != actual_model_id)
     )
 
-    # ── Cost tracker: record per-request estimated cost ───────────────────────
+    # ── Cost tracker & budget guard: track input/output tokens and USD cost ──
     _routing_tier = "unknown"
+    _prev_tokens = int(state.get("tokens_used", 0) or 0)
+    _prev_cost = float(state.get("estimated_cost_usd", 0.0) or 0.0)
+    _input_tok_est = max(
+        sum(len(str(m.get("content", ""))) for m in raw_messages if isinstance(m, dict)) // 4,
+        1,
+    )
+    _output_tok_est = len(full_response) // 4
+    _tokens_used = _prev_tokens + _input_tok_est + _output_tok_est
+    _call_cost = 0.0
     try:
         from app.routing.cost_tracker import cost_tracker
         from app.routing.model_profiles import get_profile_for_model
         _profile = get_profile_for_model(model_used_final)
         if _profile:
             _routing_tier = _profile.tier
-            _token_est = max(len(full_response) // 4, 1)
-            cost_tracker.record(
+            _call_cost = float(cost_tracker.record(
                 model=model_used_final,
                 tier=_routing_tier,
-                input_tokens=_token_est,
-                output_tokens=_token_est // 2,
+                input_tokens=_input_tok_est,
+                output_tokens=_output_tok_est,
                 latency_ms=round((_wall_time.monotonic() - _llm_start_time) * 1000, 2),
-            )
+                intent=intent,
+            ) or 0.0)
     except Exception as _cost_err:
         logger.debug(f"[CostTracker] Record failed (non-fatal): {_cost_err}")
+    _estimated_cost_usd = round(_prev_cost + _call_cost, 8)
+    from app.core.guardrails import check_request_budget
+    _within_budget, _budget_reason = check_request_budget(
+        tokens_used=_tokens_used,
+        cost_usd=_estimated_cost_usd,
+        max_tokens=int(getattr(settings, "AGENT_MAX_TOKENS_PER_REQUEST", 0) or 0),
+        max_cost_usd=float(getattr(settings, "AGENT_MAX_COST_USD_PER_REQUEST", 0.0) or 0.0),
+    )
+    _budget_exceeded = not _within_budget
+    if _budget_exceeded:
+        logger.warning("[AgentHarness] Request budget reached: %s", _budget_reason)
 
     steps = list(state.get("steps") or []) + ["generate_response"]
-    if tool_calls:
+    if tool_calls and not _budget_exceeded:
         ai_msg = AIMessage(content=f"Processing your request...")
         return {
-            "response_text":   ai_msg.content,
-            "tool_calls":      tool_calls,
-            "messages":        messages + [ai_msg],
-            "steps":           steps,
-            "iteration_count": iteration_count + 1,
-            "source_documents": final_source_docs,
-            "generation_mode":  gen_mode,
-            "active_model":     model_used_final,
-            "model_used":       model_used_final,
-            "provider_used":    provider_used_final,
-            "model_tier":       _routing_tier,
+            "response_text":      ai_msg.content,
+            "tool_calls":         tool_calls,
+            "messages":           messages + [ai_msg],
+            "steps":              steps,
+            "iteration_count":    iteration_count + 1,
+            "tokens_used":        _tokens_used,
+            "estimated_cost_usd": _estimated_cost_usd,
+            "budget_exceeded":    False,
+            "budget_reason":      None,
+            "source_documents":   final_source_docs,
+            "generation_mode":    gen_mode,
+            "active_model":       model_used_final,
+            "model_used":         model_used_final,
+            "provider_used":      provider_used_final,
+            "model_tier":         _routing_tier,
         }
+    if tool_calls and _budget_exceeded:
+        tool_calls = []
+        if not full_response:
+            full_response = f"Stopped further tool calls because the request budget was reached ({_budget_reason})."
+            if on_token:
+                try:
+                    await on_token(full_response)
+                except Exception:
+                    pass
 
     # Only append to conversation history when the response is a real AI turn.
     # Error/rate-limit messages must NOT be stored — they would appear as prior assistant
@@ -4933,19 +5103,23 @@ async def generate_response_node(
         updated_messages = messages + [ai_msg]
 
     return {
-        "response_text":     full_response,
-        "tool_calls":        tool_calls or state.get("tool_calls", []),
-        "messages":          updated_messages,
-        "steps":             steps,
-        "iteration_count":   iteration_count + 1,
-        "source_documents":  final_source_docs,   # ← authoritative: only used=True docs
-        "generation_mode":   gen_mode,            # ← "normal_rag" | "model_knowledge" | "crag_rejected"
-        "active_model":      model_used_final,
-        "model_used":        model_used_final,
-        "provider_used":     provider_used_final,
-        "model_tier":        _routing_tier,
-        "is_fallback":       _did_fallback,
-        "is_error_response": _is_error_response,
+        "response_text":      full_response,
+        "tool_calls":         [] if _budget_exceeded else (tool_calls or state.get("tool_calls", [])),
+        "messages":           updated_messages,
+        "steps":              steps,
+        "iteration_count":    iteration_count + 1,
+        "tokens_used":        _tokens_used,
+        "estimated_cost_usd": _estimated_cost_usd,
+        "budget_exceeded":    _budget_exceeded,
+        "budget_reason":      _budget_reason if _budget_exceeded else None,
+        "source_documents":   final_source_docs,   # ← authoritative: only used=True docs
+        "generation_mode":    gen_mode,            # ← "normal_rag" | "model_knowledge" | "crag_rejected"
+        "active_model":       model_used_final,
+        "model_used":         model_used_final,
+        "provider_used":      provider_used_final,
+        "model_tier":         _routing_tier,
+        "is_fallback":        _did_fallback,
+        "is_error_response":  _is_error_response,
     }
 
 
@@ -4989,9 +5163,20 @@ async def execute_tools_node(
     source_docs = list(state.get("source_documents") or [])
     web_status = dict(state.get("web_status") or {})
     gen_mode = state.get("generation_mode")
+    allowed_tools_policy = state.get("allowed_tools") if "allowed_tools" in state else None
+    from app.core.guardrails import check_tool_authorization, sanitize_external_content
+
     for tc in tool_calls:
         name      = tc["name"]
         arguments = tc.get("arguments") if "arguments" in tc else tc.get("args", {})
+
+        is_allowed, deny_reason = check_tool_authorization(name, allowed_tools_policy)
+        if not is_allowed:
+            logger.warning("[ExecuteTools] Blocked unauthorized tool '%s': %s", name, deny_reason)
+            new_messages.append(
+                HumanMessage(content=f"[Tool Result] {deny_reason}")
+            )
+            continue
 
         # The model may suggest a side-effecting remote MCP tool, but cannot
         # execute it.  Persist a one-time user-owned approval record instead.
@@ -5053,6 +5238,7 @@ async def execute_tools_node(
             try:
                 registry.is_initialized = False
                 await registry.initialize(str(request_user_id) if request_user_id else None)
+                server_name = registry.mcp_tools_map.get(name, server_name)
                 result = await registry.call_tool(
                     name,
                     arguments,
@@ -5067,6 +5253,7 @@ async def execute_tools_node(
                 result = f"Tool '{name}' is temporarily unavailable. Please try again."
 
         if name in ("tavily_search", "web_search") and result:
+            result = sanitize_external_content(str(result))
             search_q = str((arguments or {}).get("query") or state.get("resolved_query") or "")
             source_docs, web_status = _merge_web_search_tool_results(
                 state=state,
@@ -5077,6 +5264,8 @@ async def execute_tools_node(
             )
             if web_status.get("results_count") and not gen_mode:
                 gen_mode = "web_search"
+        elif (name == "search_documents" or name in registry.mcp_tools_map or server_name.startswith("remote_")) and result:
+            result = sanitize_external_content(str(result))
 
         # Use neutral label — never expose internal tool name to the conversation
         new_messages.append(
@@ -5096,6 +5285,7 @@ async def execute_tools_node(
     out_payload = {
         "messages":        messages + new_messages,
         "tool_calls":      [],
+        "tool_cycle_count": int(state.get("tool_cycle_count", 0) or 0) + 1,
         "pending_tool_approvals": pending_approvals,
         "source_documents": source_docs,
         "web_status":      web_status,
@@ -5185,9 +5375,11 @@ async def reflect_node(
     )
     validate_execution_trace(state)
 
+    next_reflection_count = int(state.get("reflection_count", 0) or 0) + (0 if reflection_passed else 1)
     return {
         "reflection_passed":   reflection_passed,
         "reflection_feedback": reflection_feedback,
+        "reflection_count":    next_reflection_count,
         "steps":               steps,
         "execution_trace":     state.get("execution_trace", []),
         "inconsistencies":     state.get("inconsistencies", []),
@@ -5288,16 +5480,57 @@ async def parallel_tool_execution_node(
         # no interactive user gesture, so it cannot satisfy the one-time approval
         # requirement enforced by execute_tools_node.
         from app.tools.registry import tool_requires_confirmation
+        from app.core.guardrails import check_tool_authorization, sanitize_external_content
+        allowed_tools_policy = state.get("allowed_tools") if "allowed_tools" in state else None
         tasks = []
-        for t in tool_dag:
+        skipped_entries: List[Dict[str, Any]] = []
+        dropped_ids: Dict[str, str] = {}
+        raw_dag = list(tool_dag)
+        if len(raw_dag) > ToolScheduler.MAX_DAG_TASKS:
+            for overflow in raw_dag[ToolScheduler.MAX_DAG_TASKS:]:
+                oid = overflow.get("id", "unknown")
+                dropped_ids[oid] = f"DAG exceeded limit of {ToolScheduler.MAX_DAG_TASKS} tasks."
+                skipped_entries.append({
+                    "id": oid,
+                    "tool": overflow.get("tool", "unknown"),
+                    "status": "skipped",
+                    "output": dropped_ids[oid],
+                    "latency_ms": 0.0,
+                    "attempts": 0,
+                })
+        for t in raw_dag[:ToolScheduler.MAX_DAG_TASKS]:
+            tid = t["id"]
             tool_name = t["tool"]
+            is_allowed, deny_reason = check_tool_authorization(tool_name, allowed_tools_policy)
+            if not is_allowed:
+                logger.warning("[ParallelToolExec] Blocked unauthorized tool '%s': %s", tool_name, deny_reason)
+                dropped_ids[tid] = deny_reason
+                skipped_entries.append({
+                    "id": tid,
+                    "tool": tool_name,
+                    "status": "skipped",
+                    "output": deny_reason,
+                    "latency_ms": 0.0,
+                    "attempts": 0,
+                })
+                continue
             server_name = registry.mcp_tools_map.get(tool_name, "")
             if tool_requires_confirmation(tool_name, server_name.startswith("remote_")):
                 logger.warning("[ParallelToolExec] Blocked remote mutation '%s' without interactive approval", tool_name)
+                reason = "Blocked: requires interactive user approval."
+                dropped_ids[tid] = reason
+                skipped_entries.append({
+                    "id": tid,
+                    "tool": tool_name,
+                    "status": "skipped",
+                    "output": reason,
+                    "latency_ms": 0.0,
+                    "attempts": 0,
+                })
                 continue
             tasks.append(
                 ToolTask(
-                    id         = t["id"],
+                    id         = tid,
                     tool       = tool_name,
                     args       = t.get("args", {}),
                     depends_on = t.get("depends_on", []),
@@ -5306,10 +5539,37 @@ async def parallel_tool_execution_node(
                 )
             )
 
+        # Cascade-skip tasks whose dependencies were dropped/blocked so
+        # ToolScheduler._validate_dag does not abort unrelated valid tasks.
+        changed = True
+        while changed:
+            changed = False
+            remaining_tasks = []
+            for task in tasks:
+                blocked_dep = next((d for d in task.depends_on if d in dropped_ids), None)
+                if blocked_dep is not None:
+                    reason = f"Skipped: dependency '{blocked_dep}' was blocked or dropped."
+                    dropped_ids[task.id] = reason
+                    skipped_entries.append({
+                        "id": task.id,
+                        "tool": task.tool,
+                        "status": "skipped",
+                        "output": reason,
+                        "latency_ms": 0.0,
+                        "attempts": 0,
+                    })
+                    changed = True
+                else:
+                    remaining_tasks.append(task)
+            tasks = remaining_tasks
+
         if not tasks:
             logger.info("[ParallelToolExec] No tool tasks in DAG to execute.")
             steps.append("parallel_tool_execution")
-            return {"tool_execution_results": None, "steps": steps}
+            return {
+                "tool_execution_results": skipped_entries or None,
+                "steps": steps,
+            }
 
 
         scheduler = ToolScheduler(
@@ -5323,12 +5583,16 @@ async def parallel_tool_execution_node(
         )
         results   = await scheduler.run(tasks)
 
-        serialized = [
+        serialized = skipped_entries + [
             {
                 "id":         r.id,
                 "tool":       r.tool,
                 "status":     r.status,
-                "output":     r.output,
+                "output":     (
+                    sanitize_external_content(str(r.output or ""))
+                    if r.tool in ("tavily_search", "web_search", "search_documents") or r.tool in registry.mcp_tools_map
+                    else r.output
+                ),
                 "latency_ms": r.latency_ms,
                 "attempts":   r.attempts,
             }
@@ -5499,13 +5763,13 @@ async def evidence_checker_node(
     has_risk            = hallucination_risk in ("medium", "high") or bool(unsupported)
 
     if verdict == "NEEDS_CORRECTION" and corrected_answer:
-        verified = corrected_answer
+        verified = _sanitize_response(corrected_answer)
         logger.info(
             f"[EvidenceChecker] Corrected {len(unsupported)} unsupported claim(s). "
             f"Risk={hallucination_risk}"
         )
     else:
-        verified = last_response
+        verified = _sanitize_response(last_response)
         logger.info(f"[EvidenceChecker] PASS — confidence={confidence:.2f}")
 
     # BUG-5c FIX: Record evidence check result in telemetry

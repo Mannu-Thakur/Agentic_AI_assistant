@@ -93,22 +93,6 @@ _ZIP_MAX_RATIO = 100                               # max compressed:uncompressed
 # Text-based extensions eligible for prompt-injection scanning
 _TEXT_EXTS = {".txt", ".md", ".json", ".csv", ".py", ".js", ".ts", ".html", ".css"}
 
-# Known prompt-injection patterns (case-insensitive)
-_PROMPT_INJECTION_PATTERNS: list[str] = [
-    "ignore previous instructions",
-    "ignore all previous",
-    "disregard previous",
-    "forget your instructions",
-    "new instructions:",
-    "act as jailbreak",
-    "dan mode",
-    "developer mode on",
-    "[system]",
-    "<!--system",
-    "<|system|>",
-    "role: system",
-]
-
 
 # ---------------------------------------------------------------------------
 # Security scan helpers
@@ -155,17 +139,102 @@ def _check_zip_bomb(contents: bytes) -> str | None:
 
 def _check_prompt_injection(contents: bytes) -> str | None:
     """
-    Scans decoded text for known prompt-injection phrases.
+    Scans decoded text for known prompt-injection phrases and patterns.
     Returns the matched pattern or None if clean.
     """
     try:
-        text = contents.decode("utf-8", errors="ignore").lower()
+        text = contents.decode("utf-8", errors="ignore")
     except Exception:
         return None
-    for pattern in _PROMPT_INJECTION_PATTERNS:
-        if pattern in text:
-            return pattern
-    return None
+    from app.core.guardrails import check_upload_injection
+    return check_upload_injection(text)
+
+
+def _extract_scannable_binary_text(contents: bytes, ext: str) -> str:
+    """Best-effort fast text extraction (no OCR) for PDF/Office upload scanning."""
+    _MAX_SCAN_CHARS = 100_000
+    try:
+        if ext == ".pdf":
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(contents))
+            parts = []
+            total = 0
+            for page in reader.pages[:20]:
+                chunk = page.extract_text() or ""
+                parts.append(chunk)
+                total += len(chunk)
+                if total >= _MAX_SCAN_CHARS:
+                    break
+            return "\n".join(parts)[:_MAX_SCAN_CHARS]
+        if ext == ".docx":
+            from docx import Document as _DocxDoc
+            doc = _DocxDoc(io.BytesIO(contents))
+            parts = []
+            total = 0
+            for p in doc.paragraphs:
+                if p.text:
+                    parts.append(p.text)
+                    total += len(p.text)
+                    if total >= _MAX_SCAN_CHARS:
+                        return "\n".join(parts)[:_MAX_SCAN_CHARS]
+            for table in doc.tables:
+                for row in table.rows:
+                    line = " ".join(cell.text for cell in row.cells if cell.text)
+                    if line:
+                        parts.append(line)
+                        total += len(line)
+                        if total >= _MAX_SCAN_CHARS:
+                            return "\n".join(parts)[:_MAX_SCAN_CHARS]
+            for section in doc.sections:
+                for container in (section.header, section.footer):
+                    if container is None:
+                        continue
+                    for p in container.paragraphs:
+                        if p.text:
+                            parts.append(p.text)
+                            total += len(p.text)
+                            if total >= _MAX_SCAN_CHARS:
+                                return "\n".join(parts)[:_MAX_SCAN_CHARS]
+            return "\n".join(parts)[:_MAX_SCAN_CHARS]
+        if ext == ".pptx":
+            from pptx import Presentation
+            prs = Presentation(io.BytesIO(contents))
+            parts = []
+            total = 0
+            for slide in prs.slides[:50]:
+                for shape in slide.shapes:
+                    if hasattr(shape, "text") and shape.text:
+                        parts.append(shape.text)
+                        total += len(shape.text)
+                        if total >= _MAX_SCAN_CHARS:
+                            return "\n".join(parts)[:_MAX_SCAN_CHARS]
+            return "\n".join(parts)[:_MAX_SCAN_CHARS]
+        if ext == ".xlsx":
+            import openpyxl
+            wb = openpyxl.load_workbook(io.BytesIO(contents), read_only=True, data_only=True)
+            try:
+                parts = []
+                total = 0
+                for sheet in wb.worksheets[:10]:
+                    for row in sheet.iter_rows(max_row=200, values_only=True):
+                        line = " ".join(str(c) for c in row if c is not None)
+                        if line:
+                            parts.append(line)
+                            total += len(line)
+                            if total >= _MAX_SCAN_CHARS:
+                                return "\n".join(parts)[:_MAX_SCAN_CHARS]
+                return "\n".join(parts)[:_MAX_SCAN_CHARS]
+            finally:
+                wb.close()
+    except ImportError as exc:
+        logger.warning(
+            "[Upload] Binary prompt-injection scan dependency missing for %s: %s",
+            ext,
+            exc,
+        )
+    except Exception as exc:
+        logger.debug("[Upload] Binary prompt-injection text scan skipped for %s: %s", ext, type(exc).__name__)
+    return ""
 
 
 async def _scan_with_clamav(contents: bytes) -> tuple[bool, str]:
@@ -173,10 +242,13 @@ async def _scan_with_clamav(contents: bytes) -> tuple[bool, str]:
     Stream file bytes to ClamAV daemon via TCP INSTREAM protocol.
 
     Returns (is_clean, message).
-    Fails OPEN (returns True) when ClamAV is not configured or unreachable,
-    so the upload is never blocked by a missing/offline antivirus daemon.
+    Fails OPEN by default when ClamAV is not configured or unreachable;
+    set ``CLAMAV_FAIL_CLOSED=True`` in production to reject unscanned uploads.
     """
+    fail_closed = bool(getattr(settings, "CLAMAV_FAIL_CLOSED", False))
     if not settings.CLAMAV_HOST:
+        if fail_closed:
+            return False, "Antivirus scanner is required but not configured."
         return True, "skipped"
 
     try:
@@ -207,16 +279,19 @@ async def _scan_with_clamav(contents: bytes) -> tuple[bool, str]:
         return True, "clean"
 
     except asyncio.TimeoutError:
-        logger.warning("[ClamAV] scan timed out — fail-open.")
-        return True, "timeout"
+        logger.warning("[ClamAV] scan timed out — %s.", "fail-closed" if fail_closed else "fail-open")
+        return (False, "Antivirus scan timed out.") if fail_closed else (True, "timeout")
     except (ConnectionRefusedError, OSError):
         logger.warning(
-            f"[ClamAV] Cannot connect to {settings.CLAMAV_HOST}:{settings.CLAMAV_PORT} — fail-open."
+            "[ClamAV] Cannot connect to %s:%s — %s.",
+            settings.CLAMAV_HOST,
+            settings.CLAMAV_PORT,
+            "fail-closed" if fail_closed else "fail-open",
         )
-        return True, "unavailable"
+        return (False, "Antivirus scanner unavailable.") if fail_closed else (True, "unavailable")
     except Exception as exc:
-        logger.warning(f"[ClamAV] Unexpected error: {exc} — fail-open.")
-        return True, "error"
+        logger.warning("[ClamAV] Unexpected error: %s — %s.", exc, "fail-closed" if fail_closed else "fail-open")
+        return (False, "Antivirus scan failed.") if fail_closed else (True, "error")
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +462,16 @@ async def upload_document(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="File content contains disallowed prompt injection patterns.",
             )
+    elif ext in {".pdf", ".docx", ".pptx", ".xlsx"}:
+        extracted = await asyncio.to_thread(_extract_scannable_binary_text, contents, ext)
+        if extracted:
+            hit = _check_prompt_injection(extracted.encode("utf-8", errors="ignore"))
+            if hit:
+                logger.warning(f"[Upload] Prompt injection in '{filename}' ({ext}): {hit!r}")
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="File content contains disallowed prompt injection patterns.",
+                )
 
 
     # ── 9. Filename sanitisation ─────────────────────────────────────────────

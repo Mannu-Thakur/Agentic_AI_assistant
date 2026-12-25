@@ -86,6 +86,26 @@ async def run_mission(
     """
     if not settings.ENABLE_MISSION_MODE:
         raise HTTPException(status_code=404, detail="Mission mode is not enabled")
+
+    from app.core.guardrails import check_user_input
+    guard = check_user_input(req.query, context="mission")
+    if not guard.allowed:
+        try:
+            from app.services.audit_service import AuditService
+            await AuditService.log_event(
+                db,
+                str(current_user.id),
+                "guardrail_blocked",
+                {"endpoint": "mission/run", "category": guard.category, "flags": guard.flags},
+                commit=True,
+            )
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=400,
+            detail="I'm sorry, but I can't process that request because it violates usage policies.",
+        )
+
     user_id    = str(current_user.id)
     session_id = req.session_id or f"mission_{user_id.replace('-', '')[:24]}"
 
@@ -161,7 +181,7 @@ async def _sse_stream(job: Job, from_index: int) -> AsyncGenerator[str, None]:
         yield f"id: {event_id}\n"
         yield f"event: {event.event_type}\n"
         yield f"data: {data}\n\n"
-        emitted_terminal = emitted_terminal or event.event_type in {"mission_complete", "error"}
+        emitted_terminal = emitted_terminal or event.event_type in {"mission_complete", "hitl_rejected", "error"}
 
     # Legacy or interrupted records can lack a terminal event.  Normal graph
     # completion already streamed one and must not be duplicated.

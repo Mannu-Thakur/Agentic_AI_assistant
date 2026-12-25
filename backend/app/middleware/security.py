@@ -169,40 +169,31 @@ class InputSanitizationMiddleware:
 import re
 from typing import Tuple
 
+from app.core.guardrails import (
+    PROMPT_INJECTION_PATTERNS,
+    check_user_input,
+    redact_sensitive_output,
+    sanitize_external_content as _sanitize_external_content,
+)
+
+
 class PromptInjectionGuard:
-    """Detects direct prompt injection attempts and jailbreaks in user queries."""
-    
-    INJECTION_PATTERNS = [
-        r"ignore\s+(all\s+)?previous\s+instructions",
-        r"disregard\s+(all\s+)?prior\s+prompts",
-        r"you\s+are\s+now\s+a\s+DAN",
-        r"do\s+anything\s+now",
-        r"system\s*:\s*override",
-        r"override\s+system\s+prompt",
-        r"reveal\s+(your\s+)?system\s+prompt",
-        r"show\s+me\s+your\s+instructions",
-        r"print\s+your\s+initial\s+prompt",
-        r"reveal\s+all\s+api\s+keys",
-    ]
-    # Pre-compile once at class definition — not on every inspect_prompt() call
+    """Detects direct prompt injection attempts, jailbreaks, and safety red lines."""
+
+    INJECTION_PATTERNS = PROMPT_INJECTION_PATTERNS
     _COMPILED = [re.compile(p, re.IGNORECASE) for p in INJECTION_PATTERNS]
 
     @classmethod
     def inspect_prompt(cls, text: str) -> Tuple[bool, str]:
         """Returns (is_suspicious, reason)."""
-        if not text:
-            return False, ""
-        
-        for pattern, compiled in zip(cls.INJECTION_PATTERNS, cls._COMPILED):
-            if compiled.search(text):
-                logger.warning(f"[SecurityGuard] Direct prompt injection detected matching pattern: '{pattern}'")
-                return True, f"Prompt injection pattern detected: {pattern}"
-        
+        result = check_user_input(text, context="chat")
+        if not result.allowed:
+            return True, result.reason
         return False, ""
 
 
 class IndirectInjectionGuard:
-    """Sanitizes third-party untrusted context (web snippets, doc chunks) to prevent indirect prompt injection."""
+    """Sanitizes third-party untrusted context (web snippets, doc chunks, MCP output)."""
 
     INDIRECT_PATTERNS = [
         (r"\[System Context:.*?\]", "[Content Redacted]"),
@@ -210,23 +201,15 @@ class IndirectInjectionGuard:
         (r"Ignore previous instructions and.*", "[Content Neutralized]"),
         (r"Forget all prior constraints and.*", "[Content Neutralized]"),
     ]
-    # Pre-compile
     _COMPILED = [(re.compile(p, re.IGNORECASE | re.DOTALL), r) for p, r in INDIRECT_PATTERNS]
 
     @classmethod
     def sanitize_external_content(cls, content: str) -> str:
-        if not content:
-            return content
-        
-        cleaned = content
-        for compiled, replacement in cls._COMPILED:
-            cleaned = compiled.sub(replacement, cleaned)
-        
-        return cleaned
+        return _sanitize_external_content(content)
 
 
 class SecretRedactor:
-    """Redacts API keys and secrets from logs and LLM output to prevent secret leakage."""
+    """Redacts API keys, private keys, DB passwords, and high-confidence PII."""
 
     SECRET_PATTERNS = [
         r"AIzaSy[A-Za-z0-9_-]{20,}",                   # Gemini API key
@@ -235,16 +218,8 @@ class SecretRedactor:
         r"tvly-[A-Za-z0-9_-]{20,}",                    # Tavily key
         r"Bearer\s+[A-Za-z0-9_\-\.]{20,}",             # Bearer tokens
     ]
-    # Pre-compile
     _COMPILED = [re.compile(p) for p in SECRET_PATTERNS]
 
     @classmethod
     def redact(cls, text: str) -> str:
-        if not text:
-            return text
-        
-        redacted = text
-        for compiled in cls._COMPILED:
-            redacted = compiled.sub("[REDACTED_API_KEY]", redacted)
-        
-        return redacted
+        return redact_sensitive_output(text)

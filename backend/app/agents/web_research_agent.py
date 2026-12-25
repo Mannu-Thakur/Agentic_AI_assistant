@@ -67,19 +67,22 @@ class WebResearchAgent(BaseAgent):
                 max_results=max_results,
             )
             # unified_web_search returns SearchResult objects; access attrs or dict
+            from app.core.guardrails import sanitize_external_content
             for r in raw_results:
                 if hasattr(r, "title"):
+                    raw_content = r.content or r.snippet or ""
                     search_results.append({
-                        "title":   r.title,
+                        "title":   sanitize_external_content(r.title or ""),
                         "url":     r.url,
-                        "content": r.content or r.snippet or "",
+                        "content": sanitize_external_content(raw_content),
                         "source":  getattr(r, "source", "web"),
                     })
                 elif isinstance(r, dict):
+                    raw_content = r.get("content") or r.get("snippet", "")
                     search_results.append({
-                        "title":   r.get("title", ""),
+                        "title":   sanitize_external_content(r.get("title", "")),
                         "url":     r.get("url", ""),
-                        "content": r.get("content") or r.get("snippet", ""),
+                        "content": sanitize_external_content(raw_content),
                         "source":  r.get("source", "web"),
                     })
         except Exception as exc:

@@ -37,6 +37,7 @@ hitl_router = APIRouter(prefix="/hitl", tags=["hitl"])
 # ── Hybrid In-Memory + Redis HITL request store ────────────────────────────────
 _hitl_pending: Dict[str, Dict[str, Any]] = {}
 _hitl_events:  Dict[str, asyncio.Event]  = {}
+_hitl_tasks:   set[asyncio.Task]         = set()
 _HITL_TTL_SECONDS = 600
 
 
@@ -205,7 +206,9 @@ def register_hitl_request(request: HITLRequest) -> asyncio.Event:
     _hitl_events[request.mission_id] = event
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(_persist_hitl_record(request.mission_id, payload))
+        task = loop.create_task(_persist_hitl_record(request.mission_id, payload))
+        _hitl_tasks.add(task)
+        task.add_done_callback(_hitl_tasks.discard)
     except RuntimeError:
         pass
     logger.info(
@@ -281,6 +284,8 @@ async def approve_hitl(
         raise HTTPException(status_code=404, detail="No pending request for this mission")
     if req.get("user_id") != str(current_user.id):
         raise HTTPException(status_code=403, detail="Access denied")
+    if req.get("_decision"):
+        raise HTTPException(status_code=409, detail="HITL request has already been decided")
 
     req["_decision"] = "approved"
     req["_reason"]   = decision.reason
@@ -289,6 +294,29 @@ async def approve_hitl(
     event = _hitl_events.get(mission_id)
     if event:
         event.set()
+    try:
+        from app.agents.job_queue import job_queue
+        resumed = job_queue.schedule_resume(mission_id, approved=True, reason=decision.reason or "")
+        if resumed:
+            await _delete_hitl_record(mission_id, req.get("user_id"))
+        elif mission_id in job_queue._jobs:
+            req.pop("_decision", None)
+            req.pop("_reason", None)
+            _hitl_pending[mission_id] = req
+            await _persist_hitl_record(mission_id, req)
+            raise HTTPException(
+                status_code=409,
+                detail="Mission is no longer awaiting approval or is already resuming.",
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        req.pop("_decision", None)
+        req.pop("_reason", None)
+        _hitl_pending[mission_id] = req
+        await _persist_hitl_record(mission_id, req)
+        logger.error("[HITL] Failed to schedule approval resume for mission=%s: %s", mission_id, exc)
+        raise HTTPException(status_code=500, detail="Failed to resume mission after approval.")
 
     logger.info(f"[HITL] ✓ Approved mission={mission_id} by user={current_user.id}")
     return {"mission_id": mission_id, "status": "approved"}
@@ -306,6 +334,8 @@ async def reject_hitl(
         raise HTTPException(status_code=404, detail="No pending request for this mission")
     if req.get("user_id") != str(current_user.id):
         raise HTTPException(status_code=403, detail="Access denied")
+    if req.get("_decision"):
+        raise HTTPException(status_code=409, detail="HITL request has already been decided")
 
     req["_decision"] = "rejected"
     req["_reason"]   = decision.reason
@@ -314,6 +344,29 @@ async def reject_hitl(
     event = _hitl_events.get(mission_id)
     if event:
         event.set()
+    try:
+        from app.agents.job_queue import job_queue
+        resumed = job_queue.schedule_resume(mission_id, approved=False, reason=decision.reason or "")
+        if resumed:
+            await _delete_hitl_record(mission_id, req.get("user_id"))
+        elif mission_id in job_queue._jobs:
+            req.pop("_decision", None)
+            req.pop("_reason", None)
+            _hitl_pending[mission_id] = req
+            await _persist_hitl_record(mission_id, req)
+            raise HTTPException(
+                status_code=409,
+                detail="Mission is no longer awaiting approval or is already resuming.",
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        req.pop("_decision", None)
+        req.pop("_reason", None)
+        _hitl_pending[mission_id] = req
+        await _persist_hitl_record(mission_id, req)
+        logger.error("[HITL] Failed to schedule rejection for mission=%s: %s", mission_id, exc)
+        raise HTTPException(status_code=500, detail="Failed to cancel mission after rejection.")
 
     logger.info(f"[HITL] ✗ Rejected mission={mission_id} by user={current_user.id}")
     return {"mission_id": mission_id, "status": "rejected"}

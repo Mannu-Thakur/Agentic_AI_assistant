@@ -220,11 +220,17 @@ def route_after_grading(state: AgentState) -> str:
 
 def route_after_generation(state: AgentState) -> str:
     """After generate_response: run tools, check evidence, or reflect."""
+    from app.core.config import settings
+    if state.get("budget_exceeded", False):
+        return 'evidence_checker'
     tool_calls = state.get("tool_calls", [])
     steps = state.get("steps", [])
-    MAX_TOOL_CYCLES = 4
-    iteration = state.get('iteration_count', 0)
-    if tool_calls and 'execute_web_search' not in steps and iteration < MAX_TOOL_CYCLES:
+    max_tool_cycles = max(1, int(getattr(settings, "AGENT_MAX_TOOL_CYCLES", 4)))
+    if "tool_cycle_count" in state:
+        cycles = int(state.get("tool_cycle_count") or 0)
+    else:
+        cycles = int(state.get("iteration_count", 0) or 0)
+    if tool_calls and 'execute_web_search' not in steps and cycles < max_tool_cycles:
         return 'execute_tools'
     return 'evidence_checker'
 
@@ -236,12 +242,19 @@ def route_after_evidence_checker(state: AgentState) -> str:
 
 def route_after_reflection(state: AgentState) -> str:
     """After reflection: regenerate if quality is insufficient, else finish."""
+    from app.core.config import settings
+    if state.get("budget_exceeded", False):
+        return END
     intent = state.get("intent", INTENT_NORMAL_CHAT)
     if intent in (INTENT_VISION, INTENT_MEMORY_WRITE, INTENT_NORMAL_CHAT, INTENT_DOCUMENT_QA):
         return END
-    passed    = state.get("reflection_passed", True)
-    iteration = state.get("iteration_count", 0)
-    if not passed and iteration <= MAX_ITERATIONS:
+    passed = state.get("reflection_passed", True)
+    max_reflections = max(0, int(getattr(settings, "AGENT_MAX_REFLECTION_ITERATIONS", MAX_ITERATIONS)))
+    if "reflection_count" in state:
+        count = int(state.get("reflection_count") or 0)
+    else:
+        count = int(state.get("iteration_count", 0) or 0)
+    if not passed and count <= max_reflections:
         return "generate_response"
     return END
 
@@ -381,25 +394,26 @@ _AGENT_CHECKPOINT_DB = os.getenv(
 )
 
 def _wrap_compiled_graph(compiled):
-    """Ensure every graph invocation supplies a default thread_id for checkpointing."""
+    """Ensure every graph invocation supplies a default thread_id and recursion_limit."""
     _orig_ainvoke = compiled.ainvoke
     _orig_invoke = compiled.invoke
 
-    async def _safe_ainvoke(input, config=None, **kwargs):
+    def _apply_defaults(config):
+        from app.core.config import settings
         config = {} if config is None else dict(config)
         cfg = dict(config.get("configurable") or {})
         if "thread_id" not in cfg:
             cfg["thread_id"] = str(cfg.get("chat_id") or "default_thread")
         config["configurable"] = cfg
-        return await _orig_ainvoke(input, config, **kwargs)
+        if "recursion_limit" not in config:
+            config["recursion_limit"] = max(5, int(getattr(settings, "AGENT_RECURSION_LIMIT", 40)))
+        return config
+
+    async def _safe_ainvoke(input, config=None, **kwargs):
+        return await _orig_ainvoke(input, _apply_defaults(config), **kwargs)
 
     def _safe_invoke(input, config=None, **kwargs):
-        config = {} if config is None else dict(config)
-        cfg = dict(config.get("configurable") or {})
-        if "thread_id" not in cfg:
-            cfg["thread_id"] = str(cfg.get("chat_id") or "default_thread")
-        config["configurable"] = cfg
-        return _orig_invoke(input, config, **kwargs)
+        return _orig_invoke(input, _apply_defaults(config), **kwargs)
 
     compiled.ainvoke = _safe_ainvoke
     compiled.invoke = _safe_invoke

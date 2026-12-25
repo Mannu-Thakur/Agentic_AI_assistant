@@ -31,6 +31,7 @@ export interface MissionSSEEvent {
     | 'agent_done'
     | 'critic_done'
     | 'hitl_required'
+    | 'hitl_rejected'
     | 'mission_complete'
     | 'mission_delegated'
     | 'error';
@@ -106,7 +107,8 @@ export function streamMissionEvents(
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
 
-          for (const line of lines) {
+          for (const rawLine of lines) {
+            const line = rawLine.replace(/\r$/, '');
             if (line.startsWith('id: ')) {
               lastSeenEventId = line.slice(4).trim();
             } else if (line.startsWith('event: ')) {

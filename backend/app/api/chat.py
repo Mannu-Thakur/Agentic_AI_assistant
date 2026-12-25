@@ -216,6 +216,48 @@ async def stream_agent_message(
     if not chat:
       raise HTTPException(status_code=404, detail="Conversation session not found")
 
+    # Run input guardrails BEFORE deleting history or persisting the user message
+    # so blocked prompts cannot wipe conversation state or poison later turns.
+    from app.core.guardrails import check_user_input, sanitize_external_content
+    _guard_result = check_user_input(schema.content, context="chat")
+    if not _guard_result.allowed:
+      logger.warning(
+          "[Guardrails] Blocked chat request. category=%s reason=%s | user=%s chat=%s",
+          _guard_result.category,
+          _guard_result.reason,
+          current_user.id,
+          chat_id,
+      )
+      try:
+        from app.services.audit_service import AuditService
+        await AuditService.log_event(
+            db,
+            str(current_user.id),
+            "guardrail_blocked",
+            {
+                "endpoint": "chats/messages",
+                "chat_id": chat_id,
+                "category": _guard_result.category,
+                "flags": _guard_result.flags,
+            },
+            commit=True,
+        )
+      except Exception:
+        pass
+      _block_msg = (
+          "I'm sorry, but I can't process that request. "
+          "It appears to contain patterns that may violate usage policies."
+      )
+      async def _blocked_sse():
+        yield f"data: {json.dumps({'event': 'chunk', 'text': _block_msg})}\n\n"
+        yield f"data: {json.dumps({'event': 'metrics', 'metrics': {'guardrail_blocked': True, 'guardrail_category': _guard_result.category}})}\n\n"
+        yield "data: [DONE]\n\n"
+      return StreamingResponse(
+          _blocked_sse(),
+          media_type="text/event-stream",
+          headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+      )
+
     await ChatService.delete_messages_after(db, chat_id, schema.parent_message_id)
 
     import re as _re
@@ -506,7 +548,8 @@ async def stream_agent_message(
                             _PS.extract_text, _local_doc_path, _ftype
                         )
                     if _raw_text and _raw_text.strip():
-                        _truncated = _raw_text.strip()[:40_000]
+                        _safe_text = sanitize_external_content(_raw_text.strip())
+                        _truncated = _safe_text[:40_000]
                         _inline_parts.append(
                             f"=== Uploaded Document: {_rdoc.filename} ===\n{_truncated}"
                         )
@@ -575,6 +618,12 @@ async def stream_agent_message(
         "reflection_feedback":   None,
         "reflection_passed":     True,
         "iteration_count":       0,
+        "tool_cycle_count":      0,
+        "reflection_count":      0,
+        "tokens_used":           0,
+        "estimated_cost_usd":    0.0,
+        "budget_exceeded":       False,
+        "budget_reason":         None,
         "source_documents":      [],
         "detected_language":     None,
         "language_mode":         None,
@@ -625,27 +674,6 @@ async def stream_agent_message(
     logger.info("STREAM GENERATOR STARTED")
     request_tool_registry = None
     try:
-      # BUG-2 FIX: Run PromptInjectionGuard before the graph is invoked.
-      # Catches jailbreak / system-prompt-override patterns early and blocks
-      # the request without touching the LLM at all.
-      try:
-        from app.middleware.security import PromptInjectionGuard
-        _is_suspicious, _reason = PromptInjectionGuard.inspect_prompt(schema.content)
-        if _is_suspicious:
-          logger.warning(
-            f"[PromptInjectionGuard] Blocked request. Reason: {_reason} | "
-            f"user={current_user.id} chat={chat_id}"
-          )
-          _block_msg = (
-            "I'm sorry, but I can't process that request. "
-            "It appears to contain patterns that may violate usage policies."
-          )
-          yield f"data: {json.dumps({'event': 'chunk', 'text': _block_msg})}\n\n"
-          yield "data: [DONE]\n\n"
-          return
-      except ImportError:
-        pass  # Guard module not present — non-fatal, continue
-
       if not key_found:
           err_msg = f"Authentication failed - Missing or invalid API key for provider {(resolved_prov or 'unknown').upper()}. Configure it in Settings."
           logger.error(f"YIELDING AUTH ERROR: {err_msg}")
@@ -699,6 +727,7 @@ async def stream_agent_message(
         logger.warning(f"RequestTelemetry init failed (non-fatal): {_tel_init_err}")
 
       config = {
+          "recursion_limit": max(5, int(getattr(settings, "AGENT_RECURSION_LIMIT", 40))),
           "configurable": {
               "thread_id": f"{current_user.id}:{chat_id}",
               "user_id": current_user.id,
@@ -755,13 +784,23 @@ async def stream_agent_message(
           )
           if not is_default_graph:
               return await agent_graph.ainvoke(initial_state, config)
+          # Separate checkpointer initialization from graph execution so a
+          # runtime LLM/node failure never re-executes the turn on MemorySaver.
+          sqlite_cm = None
+          persistent_graph = None
           try:
               from app.agent.graph import get_agent_graph_with_sqlite
-              async with get_agent_graph_with_sqlite() as persistent_graph:
-                  return await persistent_graph.ainvoke(initial_state, config)
+              sqlite_cm = get_agent_graph_with_sqlite()
+              persistent_graph = await sqlite_cm.__aenter__()
           except Exception as sqlite_err:
+              sqlite_cm = None
               logger.warning(f"[AgentGraph] SQLite checkpointer unavailable ({sqlite_err}), using MemorySaver graph")
               return await agent_graph.ainvoke(initial_state, config)
+          try:
+              return await persistent_graph.ainvoke(initial_state, config)
+          finally:
+              if sqlite_cm is not None:
+                  await sqlite_cm.__aexit__(None, None, None)
 
       task = asyncio.create_task(_run_graph_with_persistence())
 
@@ -773,23 +812,37 @@ async def stream_agent_message(
       # we must cancel the task so the frontend doesn't show "Thinking" forever.
       # 120 s is generous enough for multi-step MCP + RAG + reflection chains.
       GRAPH_TIMEOUT_SECONDS = 120
+      MAX_TOTAL_SECONDS = max(
+          float(GRAPH_TIMEOUT_SECONDS),
+          float(getattr(settings, "AGENT_MAX_TOTAL_SECONDS", 180.0)),
+      )
 
       # GAP-1 FIX: Check for client disconnect inside the queue loop.
       # When the browser tab closes mid-stream, cancel the graph task to avoid
       # wasting LLM tokens and compute.
       loop = asyncio.get_running_loop()
       graph_deadline = loop.time() + GRAPH_TIMEOUT_SECONDS
+      hard_deadline = loop.time() + MAX_TOTAL_SECONDS
+      streamed_text = ""
       timed_out = False
       while not task.done() or not queue.empty():
         try:
-          # ── Hard-deadline check ───────────────────────────────────────────
-          remaining = graph_deadline - loop.time()
+          # ── Hard-deadline & idle-deadline check ───────────────────────────
+          remaining = min(graph_deadline - loop.time(), hard_deadline - loop.time())
           if remaining <= 0:
+            is_hard_cap = (hard_deadline - loop.time()) <= 0
             logger.error(
-                f"Graph task exceeded {GRAPH_TIMEOUT_SECONDS}s hard timeout "
-                f"for chat_id={chat_id} — cancelling."
+                "Graph task exceeded %s timeout for chat_id=%s — cancelling.",
+                f"{MAX_TOTAL_SECONDS}s hard wall-clock" if is_hard_cap else f"{GRAPH_TIMEOUT_SECONDS}s idle",
+                chat_id,
             )
             task.cancel()
+            try:
+                _, pending = await asyncio.wait({task}, timeout=5.0)
+                if pending:
+                    logger.warning("Timed-out graph task did not stop within 5s for chat_id=%s", chat_id)
+            except (asyncio.CancelledError, Exception):
+                pass
             yield f"data: {json.dumps({'event': 'error', 'detail': 'Request timed out. The model took too long to respond. Please try again.'})}\n\n"
             timed_out = True
             break
@@ -798,10 +851,10 @@ async def stream_agent_message(
           if await request.is_disconnected():
             logger.info(f"Client disconnected for chat_id={chat_id} — cancelling graph task")
             task.cancel()
-            # HIGH-4 FIX: await so the CancelledError propagates cleanly
-            # and internal cleanup (DB sessions, LLM client teardown) can run.
+            # HIGH-4 FIX: bounded wait so CancelledError propagates cleanly
+            # without hanging forever on an uninterruptible dependency.
             try:
-                await task
+                await asyncio.wait({task}, timeout=5.0)
             except (asyncio.CancelledError, Exception):
                 pass
             return
@@ -817,11 +870,15 @@ async def stream_agent_message(
 
           if get_task in done_set:
             chunk = get_task.result()
+            if isinstance(chunk, dict) and chunk.get("event") == "chunk":
+              streamed_text += str(chunk.get("text") or "")
             yield f"data: {json.dumps(chunk)}\n\n"
             queue.task_done()
             # Batch drain any additional tokens already queued to eliminate latency
             while not queue.empty():
               extra = queue.get_nowait()
+              if isinstance(extra, dict) and extra.get("event") == "chunk":
+                streamed_text += str(extra.get("text") or "")
               yield f"data: {json.dumps(extra)}\n\n"
               queue.task_done()
             # Each yielded chunk refreshes the deadline (model IS responding)
@@ -839,6 +896,8 @@ async def stream_agent_message(
             # Drain any remaining buffered tokens instantly
             while not queue.empty():
               chunk = queue.get_nowait()
+              if isinstance(chunk, dict) and chunk.get("event") == "chunk":
+                streamed_text += str(chunk.get("text") or "")
               yield f"data: {json.dumps(chunk)}\n\n"
               queue.task_done()
             break
@@ -994,11 +1053,27 @@ async def stream_agent_message(
             "routing_next_step": final_state.get("routing_next_step"),
             "is_private_doc_query": final_state.get("is_private_doc_query", False),
             "pending_tool_approvals": final_state.get("pending_tool_approvals", []),
+            "tool_cycle_count": final_state.get("tool_cycle_count", 0),
+            "reflection_count": final_state.get("reflection_count", 0),
+            "tokens_used": final_state.get("tokens_used", 0),
+            "estimated_cost_usd": final_state.get("estimated_cost_usd", 0.0),
+            "budget_exceeded": final_state.get("budget_exceeded", False),
+            "budget_reason": final_state.get("budget_reason"),
         })
 
       if isinstance(final_state, dict):
         for approval in final_state.get("pending_tool_approvals", []) or []:
           yield f"data: {json.dumps({'event': 'tool_approval_required', 'approval': approval})}\n\n"
+
+      # If post-stream sanitization or evidence_checker modified the answer
+      # (even if stripped to empty), emit a replace event so the live UI
+      # matches the verified DB message; if nothing was streamed (e.g. budget
+      # stop before token output), emit chunk.
+      if not timed_out:
+        if streamed_text and response_content.strip() != streamed_text.strip():
+          yield f"data: {json.dumps({'event': 'replace', 'text': response_content})}\n\n"
+        elif not streamed_text and response_content:
+          yield f"data: {json.dumps({'event': 'chunk', 'text': response_content})}\n\n"
 
       # Yield runtime telemetry metrics payload to frontend right before DB save
       yield f"data: {json.dumps({'event': 'metrics', 'metrics': metrics_store})}\n\n"

@@ -64,6 +64,11 @@ class _JsonFormatter(logging.Formatter):
             r"\1?[query redacted]",
             msg,
         )
+        try:
+            from app.core.guardrails import redact_for_logs
+            msg = redact_for_logs(msg)
+        except Exception:
+            pass
         payload = {
             "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
             "level":     record.levelname,

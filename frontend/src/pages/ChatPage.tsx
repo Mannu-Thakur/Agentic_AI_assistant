@@ -2027,12 +2027,14 @@ export default function ChatPage() {
     abortControllerRef.current = controller;
     let asstText = '';
     let animFrameId: number | null = null;
+    let pendingRenderText = '';
 
     const scheduleTokenRender = (text: string) => {
+      pendingRenderText = text;
       if (animFrameId !== null) return;
       animFrameId = requestAnimationFrame(() => {
         animFrameId = null;
-        updateMessage(asstMsgId, { content: text });
+        updateMessage(asstMsgId, { content: pendingRenderText });
       });
     };
 
@@ -2137,6 +2139,9 @@ export default function ChatPage() {
             const parsed = JSON.parse(raw);
             if (parsed.event === 'chunk') {
               asstText += parsed.text;
+              scheduleTokenRender(asstText);
+            } else if (parsed.event === 'replace' && typeof parsed.text === 'string') {
+              asstText = parsed.text;
               scheduleTokenRender(asstText);
             } else if (parsed.event === 'step') {
               setCurrentServerStep(parsed.step);
@@ -2499,6 +2504,9 @@ export default function ChatPage() {
             if (parsed.event === 'chunk') {
               asstText += parsed.text;
               updateMessage(asstId, { content: asstText });
+            } else if (parsed.event === 'replace' && typeof parsed.text === 'string') {
+              asstText = parsed.text;
+              updateMessage(asstId, { content: asstText });
             } else if (parsed.event === 'step') {
               setCurrentServerStep(parsed.step);
             } else if (parsed.event === 'routing') {
@@ -2638,6 +2646,9 @@ export default function ChatPage() {
             const p = JSON.parse(raw);
             if (p.event === 'chunk') {
               retryAsstText += p.text;
+              updateMessage(retryAsstId, { content: retryAsstText });
+            } else if (p.event === 'replace' && typeof p.text === 'string') {
+              retryAsstText = p.text;
               updateMessage(retryAsstId, { content: retryAsstText });
             } else if (p.event === 'step') {
               setCurrentServerStep(p.step);

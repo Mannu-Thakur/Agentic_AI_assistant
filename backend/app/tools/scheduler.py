@@ -64,14 +64,26 @@ class ToolScheduler:
         results = await ToolScheduler(registry).run(tasks)
     """
 
-    def __init__(self, registry, call_context: Optional[Dict[str, Any]] = None):
+    MAX_DAG_TASKS = 12
+    MAX_CONCURRENCY = 5
+    MAX_TASK_TIMEOUT = 60.0
+    MAX_TASK_RETRIES = 3
+
+    def __init__(
+        self,
+        registry,
+        call_context: Optional[Dict[str, Any]] = None,
+        max_concurrency: int = MAX_CONCURRENCY,
+    ):
         """
         Args:
             registry: Tenant-scoped ToolRegistry with an async call_tool() method.
             call_context: Authenticated request context forwarded to each call.
+            max_concurrency: Maximum tasks executing simultaneously in a level.
         """
         self._registry = registry
         self._call_context = dict(call_context or {})
+        self._max_concurrency = max(1, min(int(max_concurrency), self.MAX_CONCURRENCY))
 
     async def run(self, tasks: List[ToolTask]) -> List[ToolResult]:
         """
@@ -82,9 +94,17 @@ class ToolScheduler:
         """
         if not tasks:
             return []
+        if len(tasks) > self.MAX_DAG_TASKS:
+            raise ValueError(
+                f"Tool DAG contains {len(tasks)} tasks, exceeding limit {self.MAX_DAG_TASKS}."
+            )
 
         # Build task lookup and validate DAG
-        task_map: Dict[str, ToolTask] = {t.id: t for t in tasks}
+        task_map: Dict[str, ToolTask] = {}
+        for t in tasks:
+            if t.id in task_map:
+                raise ValueError(f"Duplicate task id '{t.id}' in tool DAG.")
+            task_map[t.id] = t
         self._validate_dag(task_map)
 
         # Track results as they complete
@@ -111,8 +131,14 @@ class ToolScheduler:
                     )
                 break
 
-            # Execute all ready tasks concurrently
-            coros = [self._execute_task(task_map[tid], results) for tid in ready]
+            # Execute all ready tasks concurrently (bounded by max_concurrency)
+            sem = asyncio.Semaphore(self._max_concurrency)
+
+            async def _run_bounded(tid: str) -> ToolResult:
+                async with sem:
+                    return await self._execute_task(task_map[tid], results)
+
+            coros = [_run_bounded(tid) for tid in ready]
             batch_results_raw = await asyncio.gather(*coros, return_exceptions=True)
 
             batch_results = []
@@ -157,13 +183,15 @@ class ToolScheduler:
         attempts = 0
         last_error = ""
         start = time.monotonic()
+        max_retries = max(0, min(int(task.retries), self.MAX_TASK_RETRIES))
+        task_timeout = max(0.01, min(float(task.timeout), self.MAX_TASK_TIMEOUT))
 
-        while attempts <= task.retries:
+        while attempts <= max_retries:
             attempts += 1
             try:
                 output = await asyncio.wait_for(
                     self._registry.call_tool(task.tool, resolved_args, **self._call_context),
-                    timeout=task.timeout,
+                    timeout=task_timeout,
                 )
                 latency_ms = round((time.monotonic() - start) * 1000, 1)
                 logger.info(
@@ -176,7 +204,7 @@ class ToolScheduler:
                     latency_ms=latency_ms, attempts=attempts,
                 )
             except asyncio.TimeoutError:
-                last_error = f"Task '{task.id}' timed out after {task.timeout}s."
+                last_error = f"Task '{task.id}' timed out after {task_timeout}s."
                 logger.warning(f"[Scheduler] TIMEOUT: {last_error}")
                 latency_ms = round((time.monotonic() - start) * 1000, 1)
                 return ToolResult(
@@ -189,7 +217,7 @@ class ToolScheduler:
                 logger.warning(
                     f"[Scheduler] ERROR task '{task.id}' attempt {attempts}: {last_error}"
                 )
-                if attempts > task.retries:
+                if attempts > max_retries:
                     break
                 await asyncio.sleep(0.5 * attempts)  # exponential backoff
 
@@ -211,10 +239,12 @@ class ToolScheduler:
         def _resolve_str(val: str) -> str:
             def replace(m: re.Match) -> str:
                 ref_id, attr = m.group(1), m.group(2)
+                if attr not in ("output", "status"):
+                    return m.group(0)
                 ref = prior_results.get(ref_id)
                 if ref is None:
                     return m.group(0)  # no substitution
-                return getattr(ref, attr, m.group(0))
+                return str(getattr(ref, attr))
             return _VAR_PATTERN.sub(replace, val)
 
         resolved: Dict[str, Any] = {}
@@ -225,9 +255,13 @@ class ToolScheduler:
                 resolved[key] = val
         return resolved
 
-    @staticmethod
-    def _validate_dag(task_map: Dict[str, ToolTask]) -> None:
-        """Validate that all dependency references point to existing tasks."""
+    @classmethod
+    def _validate_dag(cls, task_map: Dict[str, ToolTask]) -> None:
+        """Validate DAG bounds and ensure all dependency references exist."""
+        if len(task_map) > cls.MAX_DAG_TASKS:
+            raise ValueError(
+                f"Tool DAG contains {len(task_map)} tasks, exceeding limit {cls.MAX_DAG_TASKS}."
+            )
         for tid, task in task_map.items():
             for dep in task.depends_on:
                 if dep not in task_map:

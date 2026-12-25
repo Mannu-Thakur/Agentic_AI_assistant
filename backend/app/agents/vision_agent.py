@@ -45,7 +45,50 @@ def _model_supports_vision(model: str) -> bool:
     return any(v in m for v in _VISION_MODELS)
 
 
-def _load_image_base64(task_input: Dict[str, Any]) -> Optional[str]:
+async def _fetch_image_url_safe(url: str) -> Optional[str]:
+    """Fetch a remote image with DNS re-check, IP pinning, no redirects, and size cap."""
+    import httpx
+    from app.core.config import settings
+    from app.tools.network_safety import (
+        PublicAddressNetworkBackend,
+        assert_public_dns_resolution,
+    )
+
+    max_bytes = max(1, int(getattr(settings, "MAX_UPLOAD_SIZE_MB", 20))) * 1024 * 1024
+    canonical = await assert_public_dns_resolution(url, allow_http=False)
+    transport = httpx.AsyncHTTPTransport(retries=0)
+    network_backend = getattr(getattr(transport, "_pool", None), "_network_backend", None)
+    if network_backend is None:
+        raise RuntimeError("HTTP transport cannot enforce public-address pinning.")
+    transport._pool._network_backend = PublicAddressNetworkBackend()
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(10.0),
+        follow_redirects=False,
+        trust_env=False,
+        transport=transport,
+    ) as client:
+        async with client.stream("GET", canonical) as resp:
+            resp.raise_for_status()
+            content_type = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if content_type and (not content_type.startswith("image/") or content_type == "image/svg+xml"):
+                raise ValueError(f"Refused non-raster image content-type: {content_type}")
+            content_length = resp.headers.get("content-length")
+            if content_length:
+                try:
+                    if int(content_length) > max_bytes:
+                        raise ValueError("Remote image exceeds maximum allowed size.")
+                except ValueError as exc:
+                    if "exceeds maximum" in str(exc):
+                        raise
+            chunks = bytearray()
+            async for chunk in resp.aiter_bytes():
+                chunks.extend(chunk)
+                if len(chunks) > max_bytes:
+                    raise ValueError("Remote image exceeds maximum allowed size.")
+            return base64.b64encode(bytes(chunks)).decode()
+
+
+def _load_image_base64(task_input: Dict[str, Any], *, allow_url: bool = True) -> Optional[str]:
     """Load image as base64 from base64 string, path, or URL."""
     # Already base64
     b64 = task_input.get("image_base64", "")
@@ -58,15 +101,19 @@ def _load_image_base64(task_input: Dict[str, Any]) -> Optional[str]:
         with open(path, "rb") as f:
             return base64.b64encode(f.read()).decode()
 
-    # From URL
+    # From URL (SSRF-safe: validate DNS, pin public IP, disable redirects, cap size)
     url = task_input.get("image_url", "")
-    if url:
+    if url and allow_url:
         try:
-            import urllib.request
-            with urllib.request.urlopen(url, timeout=10) as resp:
-                return base64.b64encode(resp.read()).decode()
+            import asyncio
+            try:
+                asyncio.get_running_loop()
+                logger.warning("[VisionAgent] Synchronous URL fetch skipped inside running loop.")
+                return None
+            except RuntimeError:
+                return asyncio.run(_fetch_image_url_safe(url))
         except Exception as exc:
-            logger.warning(f"[VisionAgent] URL load failed: {exc}")
+            logger.warning(f"[VisionAgent] URL load blocked/failed: {exc}")
 
     return None
 
@@ -148,7 +195,8 @@ async def _ocr_fallback(image_b64: str) -> str:
 
         img_bytes = base64.b64decode(image_b64)
         img = Image.open(io.BytesIO(img_bytes))
-        text = pytesseract.image_to_string(img)
+        from app.core.guardrails import sanitize_external_content
+        text = sanitize_external_content(pytesseract.image_to_string(img))
         return f"**OCR extracted text:**\n\n{text.strip()}" if text.strip() else "No text found in image."
     except Exception as exc:
         return f"*(Vision analysis unavailable and OCR failed: {exc})*"
@@ -188,7 +236,17 @@ class VisionAgent(BaseAgent):
         logger.info(f"[VisionAgent] query={query[:60]!r} model={model}")
 
         # ── Step 1: Load image ────────────────────────────────────────────────
-        image_b64 = _load_image_base64(task_input)
+        image_b64 = _load_image_base64(task_input, allow_url=False)
+        if not image_b64 and task_input.get("image_url"):
+            try:
+                image_b64 = await _fetch_image_url_safe(task_input["image_url"])
+            except Exception as exc:
+                logger.warning(f"[VisionAgent] Async URL load blocked/failed: {exc}")
+                return AgentResult(
+                    agent_name=self.name,
+                    success=False,
+                    error=f"Remote image URL was blocked or failed validation: {exc}",
+                )
         if not image_b64:
             return AgentResult(
                 agent_name=self.name,

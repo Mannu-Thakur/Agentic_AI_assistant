@@ -336,6 +336,7 @@ async def supervisor_classify_node(state: MissionState, config: RunnableConfig) 
                     **({"doc_type": raw["doc_type"]} if raw.get("doc_type") else {}),
                 },
                 metadata={"priority": raw.get("priority", 1)},
+                max_retries=max(0, int(getattr(settings, "MISSION_AGENT_MAX_RETRIES", 1))),
             )
             agent_tasks.append(task.to_dict())
 
@@ -369,7 +370,9 @@ async def supervisor_classify_node(state: MissionState, config: RunnableConfig) 
 # ─────────────────────────────────────────────────────────────────────────────
 
 async def parallel_dispatch_node(state: MissionState, config: RunnableConfig) -> Dict:
-    """Fan-out: run all agent tasks concurrently."""
+    """Fan-out: run agent tasks concurrently with bounded parallelism, timeout, and retries."""
+    from app.core.config import settings
+
     t0 = time.perf_counter()
     agent_tasks = state.get("agent_tasks", [])
     trace = list(state.get("supervisor_trace") or [])
@@ -378,30 +381,111 @@ async def parallel_dispatch_node(state: MissionState, config: RunnableConfig) ->
         trace.append({"node": "parallel_dispatch", "status": "SKIPPED", "reason": "No tasks"})
         return {"supervisor_trace": trace, "agent_results": {}}
 
+    agent_timeout = max(0.05, float(getattr(settings, "MISSION_AGENT_TIMEOUT_SECONDS", 60.0)))
+    default_max_retries = max(0, int(getattr(settings, "MISSION_AGENT_MAX_RETRIES", 1)))
+    max_parallel = max(1, int(getattr(settings, "MISSION_MAX_PARALLEL_AGENTS", 5)))
+    sem = asyncio.Semaphore(max_parallel)
+
     async def run_one_task(task_dict: Dict) -> tuple[str, Dict]:
         task = AgentTask(**{
             k: v for k, v in task_dict.items()
             if k in AgentTask.__dataclass_fields__
         })
         agent_name = task.agent_name
-        try:
-            agent = agent_registry.get(agent_name)
-            task.mark_started()
-            result: AgentResult = await agent.run(task.input)
-            task.mark_done(result.to_dict())
-            logger.info(f"[Supervisor] ✓ Agent '{agent_name}' done in {task.duration_ms:.0f}ms")
-            return agent_name, result.to_dict()
-        except Exception as exc:
-            task.mark_failed(str(exc))
-            logger.error(f"[Supervisor] ✗ Agent '{agent_name}' failed: {exc}")
-            return agent_name, AgentResult(
-                agent_name=agent_name, success=False, error=str(exc)
-            ).to_dict()
+        raw_retries = task_dict.get("max_retries")
+        effective_retries = default_max_retries if raw_retries is None else raw_retries
+        max_retries = max(0, min(int(effective_retries), 3))
+        attempts = 0
+        last_error = ""
+        timed_out = False
 
-    # Execute all tasks concurrently
+        async with sem:
+            task.mark_started()
+            try:
+                agent = agent_registry.get(agent_name)
+            except Exception as exc:
+                task.mark_failed(str(exc))
+                logger.error(f"[Supervisor] ✗ Agent '{agent_name}' unavailable: {exc}")
+                return agent_name, AgentResult(
+                    agent_name=agent_name,
+                    success=False,
+                    error=str(exc),
+                    metadata={"attempts": 0, "timed_out": False},
+                ).to_dict()
+
+            while attempts <= max_retries:
+                attempts += 1
+                task.retries = attempts - 1
+                try:
+                    result: AgentResult = await asyncio.wait_for(
+                        agent.run(task.input),
+                        timeout=agent_timeout,
+                    )
+                    res_dict = result.to_dict()
+                    meta = dict(res_dict.get("metadata") or {})
+                    meta.setdefault("attempts", attempts)
+                    meta.setdefault("timed_out", False)
+                    res_dict["metadata"] = meta
+                    task.mark_done(res_dict)
+                    logger.info(
+                        f"[Supervisor] ✓ Agent '{agent_name}' done in {task.duration_ms:.0f}ms "
+                        f"(attempt {attempts})"
+                    )
+                    return agent_name, res_dict
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    last_error = f"Agent '{agent_name}' timed out after {agent_timeout}s"
+                    logger.warning(f"[Supervisor] ⏱ {last_error}")
+                    break
+                except Exception as exc:
+                    last_error = str(exc)
+                    logger.warning(
+                        f"[Supervisor] ✗ Agent '{agent_name}' attempt {attempts} failed: {exc}"
+                    )
+                    if attempts > max_retries:
+                        break
+                    await asyncio.sleep(0.5 * attempts)
+
+        task.mark_failed(last_error)
+        return agent_name, AgentResult(
+            agent_name=agent_name,
+            success=False,
+            error=last_error,
+            metadata={"attempts": attempts, "timed_out": timed_out},
+        ).to_dict()
+
+    # Execute all tasks concurrently (bounded by semaphore)
     coros = [run_one_task(t) for t in agent_tasks]
     pairs = await asyncio.gather(*coros, return_exceptions=False)
-    agent_results = dict(pairs)
+    agent_results: Dict[str, Dict] = {}
+    for name, res in pairs:
+        if name not in agent_results:
+            agent_results[name] = res
+            continue
+        # Merge duplicate agent_name task outputs instead of silently overwriting
+        prev = dict(agent_results[name])
+        prev_content = (prev.get("content") or "").strip()
+        new_content = (res.get("content") or "").strip()
+        if prev_content and new_content:
+            prev["content"] = f"{prev_content}\n\n{new_content}"
+        elif new_content:
+            prev["content"] = new_content
+        prev["sources"] = list(prev.get("sources") or []) + list(res.get("sources") or [])
+        prev["artifacts"] = list(prev.get("artifacts") or []) + list(res.get("artifacts") or [])
+        prev["success"] = bool(prev.get("success", False)) and bool(res.get("success", False))
+        if res.get("error"):
+            prev["error"] = "; ".join(x for x in (prev.get("error"), res.get("error")) if x)
+        prev_meta = dict(prev.get("metadata") or {})
+        new_meta = dict(res.get("metadata") or {})
+        if prev_meta.get("requires_approval") or new_meta.get("requires_approval"):
+            prev_meta["requires_approval"] = True
+            reasons = [r for r in (prev_meta.get("approval_reason"), new_meta.get("approval_reason")) if r]
+            if reasons:
+                prev_meta["approval_reason"] = "; ".join(dict.fromkeys(reasons))
+        prev_meta["attempts"] = int(prev_meta.get("attempts", 0) or 0) + int(new_meta.get("attempts", 0) or 0)
+        prev_meta["timed_out"] = bool(prev_meta.get("timed_out", False)) or bool(new_meta.get("timed_out", False))
+        prev["metadata"] = prev_meta
+        agent_results[name] = prev
 
     # Collect all artifacts from results
     all_artifacts: List[Dict] = []
@@ -413,6 +497,14 @@ async def parallel_dispatch_node(state: MissionState, config: RunnableConfig) ->
         "node":          "parallel_dispatch",
         "status":        "DONE",
         "agents_run":    list(agent_results.keys()),
+        "agent_metrics": {
+            name: {
+                "success": bool(res.get("success", False)),
+                "attempts": (res.get("metadata") or {}).get("attempts", 1),
+                "timed_out": bool((res.get("metadata") or {}).get("timed_out", False)),
+            }
+            for name, res in agent_results.items()
+        },
         "duration_ms":   duration_ms,
     })
 
@@ -436,7 +528,7 @@ async def result_collector_node(state: MissionState, config: RunnableConfig) -> 
     all_content_parts: List[str] = []
     all_sources: List[Dict] = []
     requires_approval = False
-    approval_reason   = ""
+    approval_reasons: List[str] = []
 
     for agent_name, result in agent_results.items():
         content = result.get("content", "")
@@ -450,7 +542,11 @@ async def result_collector_node(state: MissionState, config: RunnableConfig) -> 
         meta = result.get("metadata", {})
         if meta.get("requires_approval"):
             requires_approval = True
-            approval_reason   = meta.get("approval_reason", "Approval needed")
+            reason_text = meta.get("approval_reason", "Approval needed")
+            if reason_text and reason_text not in approval_reasons:
+                approval_reasons.append(reason_text)
+
+    approval_reason = "; ".join(approval_reasons)
 
     merged_content = "\n\n---\n\n".join(all_content_parts)
 
@@ -571,6 +667,13 @@ async def synthesizer_node(state: MissionState, config: RunnableConfig) -> Dict:
     except Exception as exc:
         logger.warning(f"[Supervisor] Synthesis LLM failed: {exc}, using merged output")
 
+    try:
+        from app.agent.nodes import _sanitize_response
+        final_response = _sanitize_response(final_response)
+    except Exception:
+        from app.core.guardrails import redact_sensitive_output
+        final_response = redact_sensitive_output(final_response)
+
     duration_ms = round((time.perf_counter() - t0) * 1000, 2)
     trace.append({
         "node":        "synthesizer",
@@ -580,6 +683,23 @@ async def synthesizer_node(state: MissionState, config: RunnableConfig) -> Dict:
 
     return {
         "final_response": final_response,
+        "artifacts": list(state.get("artifacts") or []),
+        "supervisor_trace": trace,
+    }
+
+
+async def hitl_gate_node(state: MissionState, config: RunnableConfig) -> Dict:
+    """Record human-in-the-loop gate resolution before synthesis resumes."""
+    trace = list(state.get("supervisor_trace") or [])
+    status = state.get("approval_status", "approved")
+    trace.append({
+        "node": "hitl_gate",
+        "status": "DONE" if status == "approved" else "REJECTED",
+        "approval_status": status,
+        "reason": state.get("approval_reason", ""),
+    })
+    return {
+        "approval_status": status,
         "supervisor_trace": trace,
     }
 
@@ -609,6 +729,9 @@ async def delegate_to_agent_graph_node(state: MissionState, config: RunnableConf
 def route_after_classify(state: MissionState) -> str:
     if state.get("is_mission", False) and state.get("agent_tasks"):
         return "parallel_dispatch"
+    if int(state.get("retry_count", 0) or 0) > 0 and state.get("merged_content"):
+        logger.warning("[Supervisor] Re-plan returned no mission tasks; synthesizing prior merged content")
+        return "synthesizer"
     return "delegate"
 
 
@@ -619,27 +742,32 @@ CRITIC_PASS_THRESHOLD = 0.65  # score below this triggers a retry
 def route_after_critic(state: MissionState) -> str:
     """
     After critic_verification, decide what to do:
-      1. HITL needed → END (graph interrupted, waits for human approval)
-      2. Critic failed + retries left → supervisor_classify (re-plan with feedback)
-      3. Otherwise → synthesizer (produce final response)
+      1. HITL rejected → END
+      2. HITL needed (unapproved) → hitl_gate (paused by interrupt_before when checkpointed)
+      3. Critic failed + retries left → supervisor_classify (re-plan with feedback)
+      4. Otherwise → synthesizer (produce final response)
     """
-    # 1 — HITL gate (human approval required)
-    if state.get("requires_approval") and state.get("approval_status") != "approved":
-        return END
+    if state.get("requires_approval"):
+        approval_status = state.get("approval_status")
+        if approval_status == "rejected":
+            return END
+        if approval_status != "approved":
+            return "hitl_gate"
 
-    # 2 — Critic retry: low score and we haven't hit the limit
+    # Critic retry: low score and we haven't hit the limit (retry_count was
+    # incremented in critic_verification_node, so <= grants MAX_CRITIC_RETRIES retries).
     score     = float(state.get("critic_score", 1.0))
     passes    = bool(state.get("critic_passes", True))
     retries   = int(state.get("retry_count", 0))
 
-    if not passes and score < CRITIC_PASS_THRESHOLD and retries < MAX_CRITIC_RETRIES:
+    if not passes and score < CRITIC_PASS_THRESHOLD and retries <= MAX_CRITIC_RETRIES:
         logger.info(
-            f"[Supervisor] Critic retry #{retries+1} triggered "
+            f"[Supervisor] Critic retry #{retries} triggered "
             f"(score={score:.2f} < {CRITIC_PASS_THRESHOLD})"
         )
         return "supervisor_classify"
 
-    # 3 — Proceed to synthesis
+    # Proceed to synthesis
     return "synthesizer"
 
 
@@ -649,14 +777,15 @@ def route_after_critic(state: MissionState) -> str:
 
 def build_supervisor_graph(checkpointer=None):
     """
-    Build and compile the Supervisor LangGraph with critic retry loop.
+    Build and compile the Supervisor LangGraph with critic retry loop
+    and conditional HITL interruption (only when approval is required).
 
     Graph flow:
       supervisor_classify → parallel_dispatch → result_collector
         → critic_verification:
             - score OK / max retries → synthesizer → END
             - score low & retries left → supervisor_classify (re-plan)
-            - requires HITL → END (HITL interrupt)
+            - requires HITL → hitl_gate (interrupt_before) → synthesizer → END
     """
     workflow = StateGraph(MissionState)
 
@@ -664,6 +793,7 @@ def build_supervisor_graph(checkpointer=None):
     workflow.add_node("parallel_dispatch",   parallel_dispatch_node)
     workflow.add_node("result_collector",    result_collector_node)
     workflow.add_node("critic_verification", critic_verification_node)
+    workflow.add_node("hitl_gate",           hitl_gate_node)
     workflow.add_node("synthesizer",         synthesizer_node)
     workflow.add_node("delegate",            delegate_to_agent_graph_node)
 
@@ -674,6 +804,7 @@ def build_supervisor_graph(checkpointer=None):
         route_after_classify,
         {
             "parallel_dispatch": "parallel_dispatch",
+            "synthesizer":       "synthesizer",
             "delegate":          "delegate",
         },
     )
@@ -681,24 +812,26 @@ def build_supervisor_graph(checkpointer=None):
     workflow.add_edge("parallel_dispatch", "result_collector")
     workflow.add_edge("result_collector",  "critic_verification")
 
-    # Critic gate: retry re-plan, HITL, or proceed to synthesizer
+    # Critic gate: retry re-plan, conditional HITL pause, or proceed to synthesizer
     workflow.add_conditional_edges(
         "critic_verification",
         route_after_critic,
         {
             "supervisor_classify": "supervisor_classify",
+            "hitl_gate":           "hitl_gate",
             "synthesizer":         "synthesizer",
             END:                   END,
         },
     )
 
+    workflow.add_edge("hitl_gate",   "synthesizer")
     workflow.add_edge("synthesizer", END)
     workflow.add_edge("delegate",    END)
 
     compile_kwargs: Dict[str, Any] = {}
     if checkpointer:
-        compile_kwargs["checkpointer"]    = checkpointer
-        compile_kwargs["interrupt_before"] = ["synthesizer"]
+        compile_kwargs["checkpointer"]     = checkpointer
+        compile_kwargs["interrupt_before"] = ["hitl_gate"]
 
     return workflow.compile(**compile_kwargs)
 

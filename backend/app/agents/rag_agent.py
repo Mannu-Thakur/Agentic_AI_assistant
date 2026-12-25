@@ -86,11 +86,12 @@ class RagAgent(BaseAgent):
                 api_key=embedding_key,
             )
 
+            from app.core.guardrails import sanitize_external_content
             for i, chunk in enumerate(raw_chunks or [], start=1):
                 if isinstance(chunk, dict):
                     chunks.append({
                         "index":    i,
-                        "content":  chunk.get("content", chunk.get("text", "")),
+                        "content":  sanitize_external_content(chunk.get("content", chunk.get("text", ""))),
                         "filename": chunk.get("filename", chunk.get("source", f"doc_{i}")),
                         "distance": chunk.get("distance", 0.0),
                         "score":    chunk.get("score", 0.0),
@@ -99,7 +100,7 @@ class RagAgent(BaseAgent):
                     # LangChain Document
                     chunks.append({
                         "index":    i,
-                        "content":  chunk.page_content,
+                        "content":  sanitize_external_content(chunk.page_content),
                         "filename": chunk.metadata.get("source", f"doc_{i}"),
                         "distance": chunk.metadata.get("distance", 0.0),
                         "score":    chunk.metadata.get("score", 0.0),

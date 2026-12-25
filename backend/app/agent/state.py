@@ -234,3 +234,11 @@ class AgentState(TypedDict):
     # True when all providers failed and a user-facing error fallback was emitted
     is_error_response: Optional[bool]
 
+    # ── Agent Harnessing & Resource Budgets ───────────────────────────────────
+    tool_cycle_count: int
+    reflection_count: int
+    tokens_used: int
+    estimated_cost_usd: float
+    budget_exceeded: bool
+    budget_reason: Optional[str]
+

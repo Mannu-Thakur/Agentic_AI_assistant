@@ -309,6 +309,18 @@ export function useMission() {
         notifyDelegated();
       }
 
+      else if (type === 'hitl_rejected') {
+        if (terminalHandled) return;
+        terminalHandled = true;
+        statusPollCancelled = true;
+        setMission(prev => ({
+          ...prev,
+          status: 'complete',
+          hitlRequest: null,
+          finalResponse: data.reason || 'Action was rejected by the user and will not be executed.',
+        }));
+      }
+
       else if (type === 'error') {
         recoverMissionStatus();
       }
@@ -357,6 +369,22 @@ export function useMission() {
             return;
           }
 
+          if (status.status === 'awaiting_approval') {
+            setMission(prev => ({
+              ...prev,
+              status: 'awaiting_approval',
+              error: '',
+              hitlRequest: prev.hitlRequest || {
+                mission_id: jobId,
+                reason: 'Human approval required before proceeding.',
+                approve_url: `/api/v1/hitl/approve/${jobId}`,
+                reject_url: `/api/v1/hitl/reject/${jobId}`,
+              },
+            }));
+            attempt = Math.max(0, attempt - 1);
+            continue;
+          }
+
           if (status.status === 'error') {
             terminalHandled = true;
             statusPollCancelled = true;
@@ -381,16 +409,37 @@ export function useMission() {
   }, [token, activeChatId, addMessage]);
 
   const handleApprove = useCallback(async () => {
-    const { jobId } = mission;
+    const { jobId, hitlRequest } = mission;
     if (!jobId || !token) return;
-    setMission(prev => ({ ...prev, status: 'running', hitlRequest: null }));
-    await approveHITL(jobId, token, 'Approved by user');
+    setMission(prev => ({ ...prev, status: 'running', hitlRequest: null, error: '' }));
+    try {
+      await approveHITL(jobId, token, 'Approved by user');
+    } catch (err: any) {
+      setMission(prev => ({
+        ...prev,
+        status: 'awaiting_approval',
+        hitlRequest,
+        error: err?.message || 'Failed to approve mission action.',
+      }));
+    }
   }, [mission, token]);
 
   const handleReject = useCallback(async () => {
-    const { jobId } = mission;
+    const { jobId, hitlRequest } = mission;
     if (!jobId || !token) return;
     const rejectMsg = 'Action was rejected by the user and will not be executed.';
+    setMission(prev => ({ ...prev, hitlRequest: null, error: '' }));
+    try {
+      await rejectHITL(jobId, token, 'Rejected by user');
+    } catch (err: any) {
+      setMission(prev => ({
+        ...prev,
+        status: 'awaiting_approval',
+        hitlRequest,
+        error: err?.message || 'Failed to reject mission action.',
+      }));
+      return;
+    }
     setMission(prev => ({
       ...prev,
       status:        'complete',
@@ -410,7 +459,6 @@ export function useMission() {
         developer_metrics: null,
       });
     }
-    await rejectHITL(jobId, token, 'Rejected by user');
   }, [mission, token, activeChatId, addMessage]);
 
   const reset = useCallback(() => {

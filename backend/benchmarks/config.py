@@ -29,7 +29,8 @@ class BenchmarkConfig:
     # ── Backend endpoints ─────────────────────────────────────────────────────
     base_url: str = "http://localhost:8000"
     auth_endpoint: str = "/api/v1/auth/login"
-    chat_endpoint: str = "/api/v1/chat/stream"
+    chats_endpoint: str = "/api/v1/chats"
+    chat_endpoint: str = "/api/v1/chats"
     health_endpoint: str = "/api/v1/health"
 
     # ── Auth credentials (read from env) ─────────────────────────────────────

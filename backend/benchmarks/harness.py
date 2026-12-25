@@ -157,11 +157,10 @@ class OmniClient:
 
         resp = await self._http.post(
             self.config.auth_url,
-            data={
-                "username": self.config.bench_email,
+            json={
+                "email": self.config.bench_email,
                 "password": self.config.bench_password,
             },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         resp.raise_for_status()
         data = resp.json()
@@ -186,7 +185,7 @@ class OmniClient:
         extra_headers: Optional[dict] = None,
     ) -> dict[str, Any]:
         """
-        POST to /api/v1/chat/stream, consume all SSE events.
+        POST to /api/v1/chats/{conversation_id}/messages, consume all SSE events.
 
         Returns accumulated dict with:
           response_text, intent, generation_mode, answer_confidence,
@@ -203,12 +202,20 @@ class OmniClient:
             headers.update(extra_headers)
 
         payload: dict[str, Any] = {
-            "message": message,
+            "content": message,
             "model":   model,
-            "stream":  True,
         }
-        if conversation_id:
-            payload["conversation_id"] = conversation_id
+
+        if not conversation_id:
+            create_resp = await self._http.post(
+                self.config.chat_url,
+                json={"title": f"Benchmark: {message[:40]}"},
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            create_resp.raise_for_status()
+            conversation_id = create_resp.json()["id"]
+
+        stream_url = f"{self.config.chat_url.rstrip('/')}/{conversation_id}/messages"
 
         # Accumulator
         acc: dict[str, Any] = {
@@ -232,7 +239,7 @@ class OmniClient:
 
         async with self._http.stream(
             "POST",
-            self.config.chat_url,
+            stream_url,
             json=payload,
             headers=headers,
             timeout=self.config.default_timeout_s,
@@ -247,6 +254,8 @@ class OmniClient:
                 data_str = line[len("data:"):].strip()
                 if not data_str:
                     continue
+                if data_str == "[DONE]":
+                    break
 
                 try:
                     event = json.loads(data_str)
@@ -255,14 +264,25 @@ class OmniClient:
                     acc["response_text"] += data_str
                     continue
 
-                etype = event.get("type", "")
+                etype = event.get("event") or event.get("type", "")
 
-                if etype == "token":
+                if etype == "chunk":
+                    acc["response_text"] += event.get("text", "")
+
+                elif etype == "replace":
+                    if isinstance(event.get("text"), str):
+                        acc["response_text"] = event["text"]
+
+                elif etype == "token":
                     acc["response_text"] += event.get("content", "")
+
+                elif etype == "routing":
+                    if "intent" in event:
+                        acc["intent"] = event["intent"]
 
                 elif etype in ("telemetry", "devhud", "metrics"):
                     # Extract all useful state fields from telemetry event
-                    tdata = event.get("data", event)
+                    tdata = event.get("metrics") or event.get("data") or event
                     acc["telemetry"] = tdata
 
                     # Flatten common fields
@@ -283,7 +303,9 @@ class OmniClient:
                         acc["web_status"] = tdata["web_status"]
 
                 elif etype == "error":
-                    raise RuntimeError(f"Backend error: {event.get('message', event)}")
+                    raise RuntimeError(
+                        f"Backend error: {event.get('detail') or event.get('message') or event}"
+                    )
 
                 elif etype == "done":
                     break
