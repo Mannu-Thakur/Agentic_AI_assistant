@@ -44,6 +44,9 @@ export const DiffViewer: React.FC = () => {
             <Edit3 className="w-3.5 h-3.5" />
             <span>{diffResult.total_modifications} Modifications</span>
           </span>
+          <span className="px-2 py-0.5 rounded-full bg-violet-500/10 border border-violet-500/20 text-violet-300 font-semibold">
+            {diffResult.change_percentage}% changed
+          </span>
         </div>
 
         <div className="flex items-center space-x-2">
@@ -82,7 +85,7 @@ export const DiffViewer: React.FC = () => {
             </div>
 
             {viewMode === 'inline' ? (
-              <div className="p-3 rounded-xl bg-background/80 leading-relaxed font-sans">
+              <div className="p-3 rounded-xl bg-background/80 leading-relaxed font-sans whitespace-pre-wrap">
                 {sec.chunks.map((chk, i) => (
                   <span
                     key={i}
@@ -100,11 +103,11 @@ export const DiffViewer: React.FC = () => {
               <div className="grid grid-cols-2 gap-4 font-sans text-xs">
                 <div className="p-3 rounded-xl bg-red-500/5 border border-red-500/20 space-y-1">
                   <span className="text-[10px] font-semibold uppercase text-red-400">Original</span>
-                  <p className="text-muted-foreground leading-relaxed">{sec.original_text || '(Empty)'}</p>
+                  <p className="text-muted-foreground leading-relaxed whitespace-pre-wrap">{sec.original_text || '(Empty)'}</p>
                 </div>
                 <div className="p-3 rounded-xl bg-emerald-500/5 border border-emerald-500/20 space-y-1">
                   <span className="text-[10px] font-semibold uppercase text-emerald-400">AI Tailored</span>
-                  <p className="text-foreground leading-relaxed">{sec.new_text || '(Empty)'}</p>
+                  <p className="text-foreground leading-relaxed whitespace-pre-wrap">{sec.new_text || '(Empty)'}</p>
                 </div>
               </div>
             )}

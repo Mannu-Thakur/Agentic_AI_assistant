@@ -60,6 +60,32 @@ _IMPORTANT_SECTIONS = ["summary", "skills", "experience", "education"]
 #  Helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _term_in_text(term: str, text_lower: str) -> bool:
+    """Case-insensitive boundary-safe match that works for C++, C#, .NET, Go, R, C."""
+    clean = term.strip().lower()
+    if not clean:
+        return False
+    if len(clean) == 1:
+        # Single-letter skills like C or R must not match C++, C#, CI/CD, or R&D
+        pattern = r"(?<![a-zA-Z0-9_+&#/.\-])" + re.escape(clean) + r"(?![a-zA-Z0-9_+&#/.\-])"
+    else:
+        pattern = r"(?<![a-zA-Z0-9_])" + re.escape(clean) + r"(?![a-zA-Z0-9_])"
+    return bool(re.search(pattern, text_lower))
+
+
+def _dedupe_ci(values: List[str]) -> List[str]:
+    """Order-preserving case-insensitive deduplication."""
+    seen = set()
+    out = []
+    for v in values:
+        clean = (v or "").strip()
+        key = clean.casefold()
+        if clean and key not in seen:
+            seen.add(key)
+            out.append(clean)
+    return out
+
+
 def _flatten_resume_text(resume: ResumeData) -> str:
     """Get all text from the resume for keyword matching."""
     parts = [
@@ -85,6 +111,11 @@ def _flatten_resume_text(resume: ResumeData) -> str:
         parts.append(edu.field_of_study)
     for cert in resume.certifications:
         parts.append(cert.name)
+    for ach in resume.achievements:
+        parts.append(ach.title)
+        parts.append(ach.description)
+    for lang in resume.languages:
+        parts.append(lang.language)
 
     return " ".join(p for p in parts if p).lower()
 
@@ -92,9 +123,9 @@ def _flatten_resume_text(resume: ResumeData) -> str:
 def _get_all_bullets(resume: ResumeData) -> List[str]:
     bullets = []
     for exp in resume.experience:
-        bullets.extend(exp.bullets)
+        bullets.extend(b for b in exp.bullets if b and b.strip())
     for proj in resume.projects:
-        bullets.extend(proj.bullets)
+        bullets.extend(b for b in proj.bullets if b and b.strip())
     return bullets
 
 
@@ -105,17 +136,16 @@ def _starts_with_action_verb(bullet: str) -> bool:
 
 
 def _has_metric(text: str) -> bool:
-    """Check if text contains a quantified metric."""
+    """Check if text contains a genuine quantified metric (excluding bare years like 2024)."""
     patterns = [
-        r"\d+%",            # 30%
-        r"\d+x",            # 2x
-        r"\$\d+",           # $1M
-        r"\d+\+",           # 100+
-        r"\d+k\b",          # 50k
-        r"\d+m\b",          # 10m
-        r"\d+[,\d]+",       # 10,000
-        r"\d+ (users|requests|services|teams|people|engineers|clients|customers)",
-        r"(increased|decreased|reduced|improved|grew|boosted) (by )?(\d+|\d+%)",
+        r"\d+(?:\.\d+)?%",          # 30%, 99.9%
+        r"\b\d+(?:\.\d+)?x\b",      # 2x, 1.5x
+        r"\$\s*\d+(?:[.,]\d+)*[kmb]?\b",  # $1M, $50,000
+        r"\b\d+(?:[.,]\d+)*\+",     # 100+, 15,000+
+        r"\b\d+(?:\.\d+)?[km]\b",   # 50k, 10m
+        r"\b\d{1,3}(?:,\d{3})+\b",  # 10,000 (comma-formatted counts, NOT bare years)
+        r"\b\d+(?:\.\d+)?\s*(?:ms|sec|seconds|min|minutes|hrs|hours|days|weeks|months|years|users|requests|services|teams|people|engineers|clients|customers|stars|downloads|events|records|documents|endpoints|apis|projects|tps|qps|rps|gb|mb|tb|kb)\b",
+        r"\b(?:increased|decreased|reduced|improved|grew|boosted|saved|cut)\s+(?:by\s+)?(?:\d+(?:\.\d+)?%?|\$\d+)",
     ]
     text_lower = text.lower()
     return any(re.search(p, text_lower) for p in patterns)
@@ -130,19 +160,17 @@ def _score_keyword_match(
     jd: Optional[JDAnalysis],
 ) -> Tuple[int, List[str], List[str]]:
     """Returns (score 0-100, matched_keywords, missing_keywords)."""
-    if not jd or not jd.keywords:
+    if not jd:
         return 75, [], []
 
-    all_keywords = list(set(jd.keywords + jd.required_skills + jd.technologies))
+    all_keywords = _dedupe_ci(jd.keywords + jd.required_skills + jd.technologies)
     if not all_keywords:
         return 75, [], []
 
     matched = []
     missing = []
     for kw in all_keywords:
-        kw_lower = kw.lower()
-        pattern = r"\b" + re.escape(kw_lower) + r"\b"
-        if re.search(pattern, resume_text):
+        if _term_in_text(kw, resume_text):
             matched.append(kw)
         else:
             missing.append(kw)
@@ -154,12 +182,12 @@ def _score_keyword_match(
 def _score_section_completeness(resume: ResumeData) -> int:
     """Check presence of important sections."""
     checks = {
-        "summary": bool(resume.summary),
-        "skills": bool(resume.skills),
+        "summary": bool(resume.summary.strip()),
+        "skills": any(bool(s and s.strip()) for sg in resume.skills for s in sg.skills),
         "experience": bool(resume.experience),
         "education": bool(resume.education),
-        "contact_name": bool(resume.personal.name),
-        "contact_email": bool(resume.personal.email),
+        "contact_name": bool(resume.personal.name.strip()),
+        "contact_email": bool(resume.personal.email.strip()),
     }
     score = int(sum(1 for v in checks.values() if v) / len(checks) * 100)
     return score
@@ -235,14 +263,16 @@ def _score_technical_skills_coverage(
     resume_text: str,
     jd: Optional[JDAnalysis],
 ) -> int:
+    has_skills = any(bool(s and s.strip()) for sg in resume.skills for s in sg.skills)
     if not jd or not jd.technologies:
-        # No JD → score based on having skills section
-        return 80 if resume.skills else 40
+        # No JD → score based on having non-empty skills section
+        return 80 if has_skills else 40
 
-    found = sum(1 for t in jd.technologies if t.lower() in resume_text)
-    if not jd.technologies:
-        return 80
-    return min(int(found / len(jd.technologies) * 100), 100)
+    deduped_tech = _dedupe_ci(jd.technologies)
+    if not deduped_tech:
+        return 80 if has_skills else 40
+    found = sum(1 for t in deduped_tech if _term_in_text(t, resume_text))
+    return min(int(found / len(deduped_tech) * 100), 100)
 
 
 def _find_duplicate_skills(resume: ResumeData) -> List[str]:
@@ -251,9 +281,12 @@ def _find_duplicate_skills(resume: ResumeData) -> List[str]:
     duplicates = []
     for sg in resume.skills:
         for skill in sg.skills:
-            skill_lower = skill.lower()
+            clean = (skill or "").strip()
+            if not clean:
+                continue
+            skill_lower = clean.lower()
             if skill_lower in seen:
-                duplicates.append(skill)
+                duplicates.append(clean)
             else:
                 seen[skill_lower] = True
     return duplicates[:10]
@@ -265,8 +298,9 @@ def _build_recommendations(
     jd: Optional[JDAnalysis],
 ) -> List[str]:
     recs = []
+    resume_text = _flatten_resume_text(resume)
 
-    if score.keyword_match < 60:
+    if jd and score.keyword_match < 60 and score.missing_keywords:
         recs.append(f"Add more JD keywords. Missing: {', '.join(score.missing_keywords[:5])}")
     if score.action_verbs < 70:
         recs.append("Start more bullets with strong action verbs (Led, Built, Developed, Reduced)")
@@ -274,10 +308,10 @@ def _build_recommendations(
         recs.append("Quantify at least 30-40% of your achievements with numbers or percentages")
     if not resume.personal.linkedin:
         recs.append("Add your LinkedIn profile URL")
-    if not resume.summary:
+    if not resume.summary.strip():
         recs.append("Add a professional summary (3-5 sentences)")
     if score.resume_length_score < 70:
-        word_count = len(_flatten_resume_text(resume).split())
+        word_count = len(resume_text.split())
         if word_count < 400:
             recs.append("Resume may be too short — expand experience bullets with more detail")
         else:
@@ -285,7 +319,7 @@ def _build_recommendations(
     if score.duplicate_skills:
         recs.append(f"Remove duplicate skills: {', '.join(score.duplicate_skills[:3])}")
     if jd and score.technical_skills_coverage < 60:
-        missing_tech = [t for t in jd.technologies if t.lower() not in _flatten_resume_text(resume)]
+        missing_tech = [t for t in _dedupe_ci(jd.technologies) if not _term_in_text(t, resume_text)]
         if missing_tech:
             recs.append(f"Add missing required technologies: {', '.join(missing_tech[:4])}")
 

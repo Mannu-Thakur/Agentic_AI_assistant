@@ -176,12 +176,14 @@ async def _parse_with_llm_and_repair(
     deterministic_findings: Dict[str, Any],
     api_key: Optional[str] = None,
     model: Optional[str] = None,
+    api_keys: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[ResumeData], bool]:
     """
     Call LLM for semantic extraction with JSON repair mechanics.
     Returns (ResumeData_or_None, llm_succeeded_boolean).
     """
     from app.resume.llm import call_llm_json
+    from app.resume.services import _unwrap_resume_json, _strip_none_recursive
 
     prompt = PARSE_RESUME_USER.format(
         resume_text=normalized_text[:10000],
@@ -190,21 +192,24 @@ async def _parse_with_llm_and_repair(
         linkedin_hint=deterministic_findings.get("linkedin", ""),
         github_hint=deterministic_findings.get("github", ""),
     )
+    llm_kwargs = {"api_key": api_key, "model": model, "max_tokens": 4096}
+    if api_keys:
+        llm_kwargs["api_keys"] = api_keys
 
     try:
         raw_result = await call_llm_json(
             system=PARSE_RESUME_SYSTEM,
             user=prompt,
-            api_key=api_key,
-            model=model,
-            max_tokens=4096,
+            **llm_kwargs,
         )
         if isinstance(raw_result, str):
             repaired_dict = _repair_malformed_json(raw_result)
-            if repaired_dict:
-                return ResumeData(**repaired_dict), True
+            if isinstance(repaired_dict, dict):
+                cleaned = _strip_none_recursive(_unwrap_resume_json(repaired_dict))
+                return ResumeData(**cleaned), True
         elif isinstance(raw_result, dict):
-            return ResumeData(**raw_result), True
+            cleaned = _strip_none_recursive(_unwrap_resume_json(raw_result))
+            return ResumeData(**cleaned), True
     except Exception as e:
         logger.warning(f"[DocumentAI Parser] LLM call failed ({e}). Triggering JSON repair & rule-based fallback.")
 
@@ -268,7 +273,7 @@ def _regex_fallback_parser(text: str, deterministic_findings: Dict[str, Any]) ->
         edu_block = sections["education"]
         inst_match = re.search(r"(?:International\s+Institute\s+of\s+Information\s+Technology|IIIT|Stanford|IIT|MIT|[A-Z][A-Za-z\s,&]+\s+(?:University|Institute|College|School))", edu_block, re.I)
         deg_match = re.search(r"(?:B\.Tech|M\.Tech|Bachelor|Master|B\.S\.|M\.S\.|Ph\.D\.|Diploma)[^\n,]*", edu_block, re.I)
-        dates_match = re.search(r"\b20\d{2}\s*(?:–|-|to)\s*20\d{2}\b", edu_block)
+        dates_match = re.search(r"\b(?:19|20)\d{2}\s*(?:–|—|-|to)\s*(?:(?:19|20)\d{2}|Present|Current)\b", edu_block, re.I)
         gpa_match = re.search(r"(?:CGPA|GPA)[:\s\(\)]*([0-9]\.[0-9]{1,2})", edu_block, re.I)
 
         inst = inst_match.group(0).strip() if inst_match else ""
@@ -396,7 +401,7 @@ def _regex_fallback_parser(text: str, deterministic_findings: Dict[str, Any]) ->
             colon_split = item.split(":", 1)
             if len(colon_split) == 2 and len(colon_split[0].split()) <= 6:
                 title = colon_split[0].strip()
-                desc = item.strip()
+                desc = colon_split[1].strip() or item.strip()
             else:
                 title = item[:60].strip()
                 desc = item.strip()
@@ -419,6 +424,7 @@ async def parse_resume_file(
     file_ext: str,
     api_key: Optional[str] = None,
     model: Optional[str] = None,
+    api_keys: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Enterprise Entry Point: Document file → validated structured ResumeData JSON.
@@ -451,7 +457,7 @@ async def parse_resume_file(
 
     # 4. LLM Extraction & JSON Repair
     llm_resume, llm_succeeded = await _parse_with_llm_and_repair(
-        normalized_text, deterministic_findings, api_key=api_key, model=model
+        normalized_text, deterministic_findings, api_key=api_key, model=model, api_keys=api_keys
     )
     telemetry.llm_used = True
     telemetry.llm_fallback_triggered = not llm_succeeded

@@ -1,26 +1,33 @@
-import React from 'react';
-import { Lightbulb, Sparkles, Zap, CheckCircle2, ArrowRight } from 'lucide-react';
+import React, { useState } from 'react';
+import { Lightbulb, Sparkles, Zap, CheckCircle2, ArrowRight, AlertCircle } from 'lucide-react';
 import { useResumeStore } from '../../store/resumeStore';
 
 const SUGGESTIONS = [
-  { id: 'add_achievements', title: 'Add Quantified Metrics', desc: 'Convert task statements into measurable outcomes with numbers and percentages', badge: 'High Impact', icon: Zap },
+  { id: 'add_achievements', title: 'Add Quantified Metrics', desc: 'Improve wording of achievements already present in your resume', badge: 'High Impact', icon: Zap },
   { id: 'improve_action_verbs', title: 'Strong Action Verbs', desc: 'Replace passive phrases like "helped with" with "Spearheaded", "Engineered", "Reduced"', badge: 'ATS Boost', icon: Sparkles },
-  { id: 'add_missing_skills', title: 'Add Missing JD Skills', desc: 'Extract missing skills from experience text and inject into Skills section', badge: 'Keyword Gap', icon: Lightbulb },
-  { id: 'improve_ats', title: 'Optimize for ATS Systems', desc: 'Align vocabulary and bullet structure with automated resume screeners', badge: 'ATS Safe', icon: CheckCircle2 },
+  { id: 'add_missing_skills', title: 'Add Missing JD Skills', desc: 'Extract missing skills evidenced in your experience and add them to Skills', badge: 'Keyword Gap', icon: Lightbulb },
+  { id: 'improve_ats', title: 'Optimize for ATS Systems', desc: 'Align vocabulary and skill ordering with automated resume screeners', badge: 'ATS Safe', icon: CheckCircle2 },
   { id: 'reduce_to_one_page', title: 'Condense to 1 Page', desc: 'Trim low-impact bullets to fit cleanly on a single page', badge: 'Formatting', icon: Zap },
   { id: 'improve_technical_wording', title: 'Technical Depth Upgrade', desc: 'Use proper engineering terminology, system architecture keywords', badge: 'Technical', icon: Sparkles },
   { id: 'improve_leadership_wording', title: 'Leadership & Ownership', desc: 'Highlight cross-functional impact, team leadership, project ownership', badge: 'Management', icon: Lightbulb },
-  { id: 'remove_repetition', title: 'Eliminate Repetitive Words', desc: 'Vary action verbs and remove redundant bullet phrasing', badge: 'Clarity', icon: CheckCircle2 },
+  { id: 'remove_repetition', title: 'Eliminate Repetitive Words', desc: 'Remove duplicate skills/bullets and vary repetitive phrasing', badge: 'Clarity', icon: CheckCircle2 },
 ];
 
 export const SuggestionsPanel: React.FC = () => {
   const { applySuggestion, isApplyingSuggestion } = useResumeStore();
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const handleApply = async (type: string) => {
+    setActiveId(type);
+    setFeedback(null);
     try {
-      await applySuggestion(type);
+      const changes = await applySuggestion(type);
+      setFeedback({ type: 'success', text: changes.join(' ') || 'Enhancement applied.' });
     } catch (err: any) {
-      alert(err.message || 'Failed to apply suggestion');
+      setFeedback({ type: 'error', text: err.message || 'Failed to apply suggestion.' });
+    } finally {
+      setActiveId(null);
     }
   };
 
@@ -32,13 +39,39 @@ export const SuggestionsPanel: React.FC = () => {
           <span>One-Click AI Resume Enhancements</span>
         </h3>
         <p className="text-xs text-muted-foreground">
-          Select any suggestion to apply AI improvements specifically targeted to that aspect.
+          Select any suggestion to apply improvements specifically targeted to that aspect.
         </p>
       </div>
+
+      {feedback && (
+        <div
+          role={feedback.type === 'error' ? 'alert' : 'status'}
+          className={`flex items-start space-x-2.5 px-4 py-3 rounded-2xl border text-xs ${
+            feedback.type === 'error'
+              ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+              : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+          }`}
+        >
+          {feedback.type === 'error' ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+          )}
+          <span className="flex-1 leading-relaxed">{feedback.text}</span>
+          <button
+            onClick={() => setFeedback(null)}
+            className="opacity-70 hover:opacity-100 font-bold px-1"
+            aria-label="Dismiss message"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {SUGGESTIONS.map((sug) => {
           const IconComp = sug.icon;
+          const isRunningThis = isApplyingSuggestion && activeId === sug.id;
           return (
             <div
               key={sug.id}
@@ -58,12 +91,21 @@ export const SuggestionsPanel: React.FC = () => {
               </div>
 
               <button
-                onClick={() => handleApply(sug.id)}
+                onClick={() => void handleApply(sug.id)}
                 disabled={isApplyingSuggestion}
                 className="flex items-center justify-center space-x-1.5 w-full py-2 rounded-xl bg-secondary hover:bg-violet-600 hover:text-white text-xs font-medium transition-all disabled:opacity-50"
               >
-                <span>Apply Enhancement</span>
-                <ArrowRight className="w-3.5 h-3.5" />
+                {isRunningThis ? (
+                  <>
+                    <div className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
+                    <span>Applying...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Apply Enhancement</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </>
+                )}
               </button>
             </div>
           );

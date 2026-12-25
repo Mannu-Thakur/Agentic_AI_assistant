@@ -16,6 +16,7 @@ Templates:
 
 import html
 import io
+import re
 from typing import Literal, Optional, List
 
 from app.resume.models import ResumeData, ExperienceEntry, EducationEntry
@@ -28,6 +29,42 @@ def _esc(text: Optional[str]) -> str:
     if not text:
         return ""
     return html.escape(text, quote=False)
+
+
+def _format_date_range(start: Optional[str], end: Optional[str], is_current: bool = False) -> str:
+    """Format start/end dates cleanly without stray dashes or phantom 'Present'."""
+    s = (start or "").strip()
+    e = (end or "").strip()
+    if is_current and not e:
+        e = "Present"
+    if s and e:
+        return f"{s} – {e}"
+    if s:
+        return f"{s} – Present" if is_current else s
+    return e
+
+
+def _strip_url_scheme(url: str) -> str:
+    return re.sub(r"^https?://", "", (url or "").strip(), flags=re.I)
+
+
+def _format_achievement_parts(title: Optional[str], description: Optional[str]) -> tuple[str, str]:
+    """Return (prefix_title, body_text) without repeating 'Title: Title: ...'."""
+    t = (title or "").strip().lstrip("–—•- ").strip()
+    d = (description or "").strip().lstrip("–—•- ").strip()
+    if t and d:
+        if d.lower() == t.lower():
+            return "", t
+        if d.lower().startswith(f"{t.lower()}:"):
+            d = d[len(t) + 1:].strip()
+            return (t, d) if d else ("", t)
+        return t, d
+    return "", (t or d)
+
+
+def _safe_filename_slug(name: Optional[str]) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "_", (name or "resume").lower()).strip("_")
+    return slug[:30] or "resume"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -133,10 +170,10 @@ def generate_pdf(resume: ResumeData, template: TemplateType = "modern") -> bytes
 
     # ── Header ────────────────────────────────────────────────────────────────
     p = resume.personal
-    story.append(Paragraph(p.name or "Your Name", name_style))
+    story.append(Paragraph(_esc(p.name or "Your Name"), name_style))
 
     if resume.headline:
-        story.append(Paragraph(resume.headline, headline_style))
+        story.append(Paragraph(_esc(resume.headline), headline_style))
 
     # Contact info row
     contact_parts = []
@@ -147,11 +184,13 @@ def generate_pdf(resume: ResumeData, template: TemplateType = "modern") -> bytes
     if p.location:
         contact_parts.append(p.location)
     if p.linkedin:
-        contact_parts.append(p.linkedin.replace("https://", ""))
+        contact_parts.append(_strip_url_scheme(p.linkedin))
     if p.github:
-        contact_parts.append(p.github.replace("https://", ""))
+        contact_parts.append(_strip_url_scheme(p.github))
     if p.website:
-        contact_parts.append(p.website.replace("https://", ""))
+        contact_parts.append(_strip_url_scheme(p.website))
+    if p.portfolio and p.portfolio != p.website:
+        contact_parts.append(_strip_url_scheme(p.portfolio))
 
     if contact_parts:
         contact_text = "  •  ".join(_esc(cp) for cp in contact_parts)
@@ -165,14 +204,14 @@ def generate_pdf(resume: ResumeData, template: TemplateType = "modern") -> bytes
         story.append(Paragraph(_esc(resume.summary), body_style))
 
     # ── Skills ───────────────────────────────────────────────────────────────
-    if resume.skills:
+    non_empty_skills = [sg for sg in resume.skills if any(s and s.strip() for s in sg.skills)]
+    if non_empty_skills:
         section_header("Skills")
         skill_rows = []
-        for sg in resume.skills:
-            if not sg.skills:
-                continue
+        for sg in non_empty_skills:
+            cleaned_skills = [s.strip() for s in sg.skills if s and s.strip()]
             cat_para = Paragraph(f"<b>{_esc(sg.category)}</b>", skill_tag_style)
-            skills_para = Paragraph(", ".join(_esc(s) for s in sg.skills), skill_tag_style)
+            skills_para = Paragraph(", ".join(_esc(s) for s in cleaned_skills), skill_tag_style)
             skill_rows.append([cat_para, skills_para])
 
         if skill_rows:
@@ -188,7 +227,7 @@ def generate_pdf(resume: ResumeData, template: TemplateType = "modern") -> bytes
     if resume.experience:
         section_header("Experience")
         for exp in resume.experience:
-            date_str = f"{_esc(exp.start_date)} – {_esc(exp.end_date) or 'Present'}"
+            date_str = _esc(_format_date_range(exp.start_date, exp.end_date, exp.is_current))
             # Role + Company row with date on right
             role_para = Paragraph(f"<b>{_esc(exp.role)}</b>", subhead_style)
             date_para = Paragraph(date_str, ParagraphStyle(
@@ -205,9 +244,14 @@ def generate_pdf(resume: ResumeData, template: TemplateType = "modern") -> bytes
                 ("TOPPADDING", (0, 0), (-1, -1), 0),
             ]))
             story.append(row)
-            story.append(Paragraph(f"{_esc(exp.company)}" + (f" — {_esc(exp.location)}" if exp.location else ""), sub2_style))
+            if exp.company or exp.location:
+                comp_loc = _esc(exp.company) + (f" — {_esc(exp.location)}" if exp.company and exp.location else _esc(exp.location))
+                story.append(Paragraph(comp_loc, sub2_style))
             for bullet in exp.bullets:
-                story.append(Paragraph(f"• {_esc(bullet)}", bullet_style))
+                if bullet and bullet.strip():
+                    story.append(Paragraph(f"• {_esc(bullet)}", bullet_style))
+            if exp.technologies:
+                story.append(Paragraph(f"<i>Technologies:</i> {', '.join(_esc(t) for t in exp.technologies)}", skill_tag_style))
             story.append(Spacer(1, 4))
 
     # ── Projects ─────────────────────────────────────────────────────────────
@@ -220,20 +264,24 @@ def generate_pdf(resume: ResumeData, template: TemplateType = "modern") -> bytes
                 subhead_style
             )
             story.append(title_para)
+            proj_link = getattr(proj, "link", "") or proj.url or proj.github_url
+            if proj_link:
+                story.append(Paragraph(_esc(_strip_url_scheme(proj_link)), sub2_style))
             if proj.description:
                 story.append(Paragraph(_esc(proj.description), body_style))
             for bullet in proj.bullets:
-                story.append(Paragraph(f"• {_esc(bullet)}", bullet_style))
+                if bullet and bullet.strip():
+                    story.append(Paragraph(f"• {_esc(bullet)}", bullet_style))
             story.append(Spacer(1, 4))
 
     # ── Education ─────────────────────────────────────────────────────────────
     if resume.education:
         section_header("Education")
         for edu in resume.education:
-            date_str = f"{edu.start_date} – {edu.end_date}" if edu.start_date else edu.end_date
-            deg_str = f"{edu.degree}" + (f" in {edu.field_of_study}" if edu.field_of_study else "")
-            inst_para = Paragraph(f"<b>{edu.institution}</b>", subhead_style)
-            date_para = Paragraph(date_str or "", ParagraphStyle(
+            date_str = _esc(_format_date_range(edu.start_date, edu.end_date))
+            deg_str = _esc(edu.degree) + (f" in {_esc(edu.field_of_study)}" if edu.field_of_study else "")
+            inst_para = Paragraph(f"<b>{_esc(edu.institution)}</b>", subhead_style)
+            date_para = Paragraph(date_str, ParagraphStyle(
                 "DateRight2", fontSize=8.5, fontName="Helvetica",
                 textColor=colors.Color(0.4, 0.4, 0.4), alignment=TA_RIGHT, leading=12,
             ))
@@ -244,24 +292,49 @@ def generate_pdf(resume: ResumeData, template: TemplateType = "modern") -> bytes
                 ("TOPPADDING", (0, 0), (-1, -1), 0),
             ]))
             story.append(row)
-            story.append(Paragraph(deg_str + (f" | GPA: {edu.gpa}" if edu.gpa else ""), sub2_style))
+            meta_parts = [deg_str] if deg_str else []
+            if edu.gpa:
+                meta_parts.append(f"GPA: {_esc(edu.gpa)}")
+            if edu.honors:
+                meta_parts.append(_esc(edu.honors))
+            if meta_parts:
+                story.append(Paragraph(" | ".join(meta_parts), sub2_style))
             story.append(Spacer(1, 4))
 
     # ── Certifications ────────────────────────────────────────────────────────
     if resume.certifications:
         section_header("Certifications")
         for cert in resume.certifications:
-            cert_str = f"<b>{cert.name}</b>" + (f" — {cert.issuer}" if cert.issuer else "") + (f" ({cert.date})" if cert.date else "")
+            cert_str = (
+                f"<b>{_esc(cert.name)}</b>"
+                + (f" — {_esc(cert.issuer)}" if cert.issuer else "")
+                + (f" ({_esc(cert.date)})" if cert.date else "")
+            )
             story.append(Paragraph(cert_str, body_style))
+
+    # ── Achievements ──────────────────────────────────────────────────────────
+    if resume.achievements:
+        section_header("Achievements")
+        for ach in resume.achievements:
+            t, d = _format_achievement_parts(ach.title, ach.description)
+            if t and d:
+                line = f"<b>{_esc(t)}</b>: {_esc(d)}"
+            else:
+                line = f"<b>{_esc(d or t)}</b>"
+            if ach.date:
+                line += f" ({_esc(ach.date)})"
+            story.append(Paragraph(f"• {line}", bullet_style))
 
     # ── Languages ─────────────────────────────────────────────────────────────
     if resume.languages:
         section_header("Languages")
         lang_str = "  •  ".join(
-            f"{l.language} ({l.proficiency})" if l.proficiency else l.language
+            f"{_esc(l.language)} ({_esc(l.proficiency)})" if l.proficiency else _esc(l.language)
             for l in resume.languages
+            if l.language and l.language.strip()
         )
-        story.append(Paragraph(lang_str, body_style))
+        if lang_str:
+            story.append(Paragraph(lang_str, body_style))
 
     doc.build(story)
     return buffer.getvalue()
@@ -306,6 +379,10 @@ def generate_docx(resume: ResumeData) -> bytes:
         contact_parts.append(p.linkedin)
     if p.github:
         contact_parts.append(p.github)
+    if p.website:
+        contact_parts.append(p.website)
+    if p.portfolio and p.portfolio != p.website:
+        contact_parts.append(p.portfolio)
 
     if contact_parts:
         c = doc.add_paragraph(" | ".join(contact_parts))
@@ -324,13 +401,14 @@ def generate_docx(resume: ResumeData) -> bytes:
         add_section("Professional Summary")
         doc.add_paragraph(resume.summary)
 
-    if resume.skills:
+    non_empty_skills = [sg for sg in resume.skills if any(s and s.strip() for s in sg.skills)]
+    if non_empty_skills:
         add_section("Skills")
-        for sg in resume.skills:
+        for sg in non_empty_skills:
             p_para = doc.add_paragraph()
             r = p_para.add_run(f"{sg.category}: ")
             r.font.bold = True
-            p_para.add_run(", ".join(sg.skills))
+            p_para.add_run(", ".join(s.strip() for s in sg.skills if s and s.strip()))
 
     if resume.experience:
         add_section("Experience")
@@ -338,12 +416,19 @@ def generate_docx(resume: ResumeData) -> bytes:
             role_para = doc.add_paragraph()
             r = role_para.add_run(exp.role)
             r.font.bold = True
-            role_para.add_run(f" — {exp.company}" + (f", {exp.location}" if exp.location else ""))
-            date_para = doc.add_paragraph(f"{exp.start_date} – {exp.end_date or 'Present'}")
-            date_para.runs[0].font.italic = True
-            date_para.runs[0].font.size = Pt(9)
+            if exp.company or exp.location:
+                role_para.add_run(
+                    (f" — {exp.company}" if exp.company else "")
+                    + (f", {exp.location}" if exp.location else "")
+                )
+            date_label = _format_date_range(exp.start_date, exp.end_date, exp.is_current)
+            if date_label:
+                date_para = doc.add_paragraph(date_label)
+                date_para.runs[0].font.italic = True
+                date_para.runs[0].font.size = Pt(9)
             for bullet in exp.bullets:
-                doc.add_paragraph(bullet, style="List Bullet")
+                if bullet and bullet.strip():
+                    doc.add_paragraph(bullet, style="List Bullet")
 
     if resume.projects:
         add_section("Projects")
@@ -352,11 +437,16 @@ def generate_docx(resume: ResumeData) -> bytes:
             r = p_para.add_run(proj.name)
             r.font.bold = True
             if proj.technologies:
-                p_para.add_run(f" | {', '.join(proj.technologies[:6])}")
+                p_para.add_run(f" | {', '.join(proj.technologies[:8])}")
+            proj_link = getattr(proj, "link", "") or proj.url or proj.github_url
+            if proj_link:
+                lp = doc.add_paragraph(proj_link)
+                lp.runs[0].font.size = Pt(9)
             if proj.description:
                 doc.add_paragraph(proj.description)
             for bullet in proj.bullets:
-                doc.add_paragraph(bullet, style="List Bullet")
+                if bullet and bullet.strip():
+                    doc.add_paragraph(bullet, style="List Bullet")
 
     if resume.education:
         add_section("Education")
@@ -364,8 +454,19 @@ def generate_docx(resume: ResumeData) -> bytes:
             e_para = doc.add_paragraph()
             r = e_para.add_run(edu.institution)
             r.font.bold = True
+            date_label = _format_date_range(edu.start_date, edu.end_date)
+            if date_label:
+                e_para.add_run(f" ({date_label})")
+            deg_parts = []
             deg = f"{edu.degree}" + (f" in {edu.field_of_study}" if edu.field_of_study else "")
-            doc.add_paragraph(deg + (f" | GPA: {edu.gpa}" if edu.gpa else ""))
+            if deg.strip():
+                deg_parts.append(deg.strip())
+            if edu.gpa:
+                deg_parts.append(f"GPA: {edu.gpa}")
+            if edu.honors:
+                deg_parts.append(edu.honors)
+            if deg_parts:
+                doc.add_paragraph(" | ".join(deg_parts))
 
     if resume.certifications:
         add_section("Certifications")
@@ -373,6 +474,26 @@ def generate_docx(resume: ResumeData) -> bytes:
             doc.add_paragraph(
                 cert.name + (f" — {cert.issuer}" if cert.issuer else "") + (f" ({cert.date})" if cert.date else "")
             )
+
+    if resume.achievements:
+        add_section("Achievements")
+        for ach in resume.achievements:
+            t, d = _format_achievement_parts(ach.title, ach.description)
+            line = f"{t}: {d}" if (t and d) else (d or t)
+            if ach.date:
+                line += f" ({ach.date})"
+            if line:
+                doc.add_paragraph(line, style="List Bullet")
+
+    if resume.languages:
+        add_section("Languages")
+        lang_str = " | ".join(
+            f"{l.language} ({l.proficiency})" if l.proficiency else l.language
+            for l in resume.languages
+            if l.language and l.language.strip()
+        )
+        if lang_str:
+            doc.add_paragraph(lang_str)
 
     buffer = io.BytesIO()
     doc.save(buffer)
@@ -392,7 +513,8 @@ def generate_markdown(resume: ResumeData) -> str:
     if resume.headline:
         lines.append(f"\n_{resume.headline}_")
 
-    contact = " | ".join(filter(None, [p.email, p.phone, p.location, p.linkedin, p.github, p.website]))
+    portfolio = p.portfolio if (p.portfolio and p.portfolio != p.website) else ""
+    contact = " | ".join(filter(None, [p.email, p.phone, p.location, p.linkedin, p.github, p.website, portfolio]))
     if contact:
         lines.append(f"\n{contact}")
 
@@ -400,18 +522,29 @@ def generate_markdown(resume: ResumeData) -> str:
         lines.append("\n## Summary\n")
         lines.append(resume.summary)
 
-    if resume.skills:
+    non_empty_skills = [sg for sg in resume.skills if any(s and s.strip() for s in sg.skills)]
+    if non_empty_skills:
         lines.append("\n## Skills\n")
-        for sg in resume.skills:
-            lines.append(f"**{sg.category}:** {', '.join(sg.skills)}")
+        for sg in non_empty_skills:
+            cleaned = [s.strip() for s in sg.skills if s and s.strip()]
+            lines.append(f"**{sg.category}:** {', '.join(cleaned)}")
 
     if resume.experience:
         lines.append("\n## Experience\n")
         for exp in resume.experience:
-            lines.append(f"### {exp.role} — {exp.company}")
-            lines.append(f"_{exp.start_date} – {exp.end_date or 'Present'}_ | {exp.location}")
+            header = f"### {exp.role}" + (f" — {exp.company}" if exp.company else "")
+            lines.append(header)
+            meta = []
+            date_label = _format_date_range(exp.start_date, exp.end_date, exp.is_current)
+            if date_label:
+                meta.append(f"_{date_label}_")
+            if exp.location:
+                meta.append(exp.location)
+            if meta:
+                lines.append(" | ".join(meta))
             for b in exp.bullets:
-                lines.append(f"- {b}")
+                if b and b.strip():
+                    lines.append(f"- {b}")
             lines.append("")
 
     if resume.projects:
@@ -420,10 +553,14 @@ def generate_markdown(resume: ResumeData) -> str:
             lines.append(f"### {proj.name}")
             if proj.technologies:
                 lines.append(f"**Tech:** {', '.join(proj.technologies)}")
+            proj_link = getattr(proj, "link", "") or proj.url or proj.github_url
+            if proj_link:
+                lines.append(f"**Link:** {proj_link}")
             if proj.description:
                 lines.append(proj.description)
             for b in proj.bullets:
-                lines.append(f"- {b}")
+                if b and b.strip():
+                    lines.append(f"- {b}")
             lines.append("")
 
     if resume.education:
@@ -431,17 +568,40 @@ def generate_markdown(resume: ResumeData) -> str:
         for edu in resume.education:
             lines.append(f"### {edu.institution}")
             deg = f"{edu.degree}" + (f" in {edu.field_of_study}" if edu.field_of_study else "")
-            lines.append(deg + (f" | GPA: {edu.gpa}" if edu.gpa else ""))
-            if edu.start_date or edu.end_date:
-                start = edu.start_date or ''
-                end = edu.end_date or ''
-                lines.append(f"_{start} – {end}_")
+            parts = [deg.strip()] if deg.strip() else []
+            if edu.gpa:
+                parts.append(f"GPA: {edu.gpa}")
+            if edu.honors:
+                parts.append(edu.honors)
+            if parts:
+                lines.append(" | ".join(parts))
+            date_label = _format_date_range(edu.start_date, edu.end_date)
+            if date_label:
+                lines.append(f"_{date_label}_")
             lines.append("")
 
     if resume.certifications:
         lines.append("\n## Certifications\n")
         for cert in resume.certifications:
-            lines.append(f"- **{cert.name}**" + (f" — {cert.issuer}" if cert.issuer else ""))
+            line = f"- **{cert.name}**" + (f" — {cert.issuer}" if cert.issuer else "") + (f" ({cert.date})" if cert.date else "")
+            lines.append(line)
+
+    if resume.achievements:
+        lines.append("\n## Achievements\n")
+        for ach in resume.achievements:
+            t, d = _format_achievement_parts(ach.title, ach.description)
+            if t and d:
+                lines.append(f"- **{t}:** {d}" + (f" ({ach.date})" if ach.date else ""))
+            elif d or t:
+                lines.append(f"- {d or t}" + (f" ({ach.date})" if ach.date else ""))
+
+    if resume.languages:
+        lines.append("\n## Languages\n")
+        lines.append(", ".join(
+            f"{l.language} ({l.proficiency})" if l.proficiency else l.language
+            for l in resume.languages
+            if l.language and l.language.strip()
+        ))
 
     return "\n".join(lines)
 
@@ -450,36 +610,34 @@ def generate_markdown(resume: ResumeData) -> str:
 #  LaTeX Code Generation
 # ─────────────────────────────────────────────────────────────────────────────
 
-import re
+_LATEX_ESCAPE_MAP = {
+    '\\': r'\textbackslash{}',
+    '&': r'\&',
+    '%': r'\%',
+    '$': r'\$',
+    '#': r'\#',
+    '_': r'\_',
+    '{': r'\{',
+    '}': r'\}',
+    '~': r'\textasciitilde{}',
+    '^': r'\textasciicircum{}',
+    '<': r'\textless{}',
+    '>': r'\textgreater{}',
+}
+_LATEX_ESCAPE_RE = re.compile("[" + re.escape("".join(_LATEX_ESCAPE_MAP.keys())) + "]")
+
 
 def escape_latex(text: str) -> str:
     """
-    Escape special LaTeX characters in standard user text fields.
-    Order is crucial: backslash must be escaped first!
+    Single-pass escape for special LaTeX characters in standard user text fields.
+    Single-pass ensures '\\textbackslash{}' braces are never double-escaped.
     """
     if not text:
         return ""
-    
-    # Strip 4-byte unicode emojis that break standard pdfLaTeX engines
-    text = re.sub(r'[\U00010000-\U0010FFFF]', '', text)
 
-    replacements = [
-        ('\\', r'\textbackslash{}'),
-        ('&', r'\&'),
-        ('%', r'\%'),
-        ('$', r'\$'),
-        ('#', r'\#'),
-        ('_', r'\_'),
-        ('{', r'\{'),
-        ('}', r'\}'),
-        ('~', r'\textasciitilde{}'),
-        ('^', r'\textasciicircum{}'),
-        ('<', r'\textless{}'),
-        ('>', r'\textgreater{}'),
-    ]
-    res = str(text)
-    for old, new in replacements:
-        res = res.replace(old, new)
+    # Strip 4-byte unicode emojis that break standard pdfLaTeX engines
+    res = re.sub(r'[\U00010000-\U0010FFFF]', '', str(text))
+    res = _LATEX_ESCAPE_RE.sub(lambda m: _LATEX_ESCAPE_MAP[m.group(0)], res)
 
     # Convert multiline formatting from textareas
     res = res.replace('\r\n', '\n')
@@ -585,19 +743,23 @@ def generate_latex(resume: ResumeData, template: TemplateType = "modern") -> str
         contacts.append(f"\\faMapMarkerAlt\\ {loc_txt}")
     if p.linkedin:
         link_clean = escape_latex_url(p.linkedin)
-        link_txt = escape_latex(p.linkedin.replace("https://", ""))
+        link_txt = escape_latex(_strip_url_scheme(p.linkedin))
         contacts.append(f"\\faLinkedin\\ \\href{{{link_clean}}}{{{link_txt}}}")
     if p.github:
         gh_clean = escape_latex_url(p.github)
-        gh_txt = escape_latex(p.github.replace("https://", ""))
+        gh_txt = escape_latex(_strip_url_scheme(p.github))
         contacts.append(f"\\faGithub\\ \\href{{{gh_clean}}}{{{gh_txt}}}")
     if p.website:
         web_clean = escape_latex_url(p.website)
-        web_txt = escape_latex(p.website.replace("https://", ""))
+        web_txt = escape_latex(_strip_url_scheme(p.website))
         contacts.append(f"\\faGlobe\\ \\href{{{web_clean}}}{{{web_txt}}}")
+    if p.portfolio and p.portfolio != p.website:
+        port_clean = escape_latex_url(p.portfolio)
+        port_txt = escape_latex(_strip_url_scheme(p.portfolio))
+        contacts.append(f"\\faLink\\ \\href{{{port_clean}}}{{{port_txt}}}")
 
     if contacts:
-        contact_str = " \\ \\$\\cdot\\$ \\ ".join(contacts)
+        contact_str = r" \ $\cdot$ \ ".join(contacts)
         lines.append(f"\\\\[6pt]{{\\small \\color{{darktext}} {contact_str}}}")
 
     lines.append(r"\end{center}")
@@ -609,14 +771,15 @@ def generate_latex(resume: ResumeData, template: TemplateType = "modern") -> str
         lines.append(f"{escape_latex(resume.summary)}")
 
     # ── Skills Section ────────────────────────────────────────────────────────
-    if resume.skills:
+    non_empty_skills = [sg for sg in resume.skills if any(s and s.strip() for s in sg.skills)]
+    if non_empty_skills:
         lines.append(r"\section*{Skills}")
         lines.append(r"\begin{itemize}[label={}]")
-        for sg in resume.skills:
-            if sg.skills:
-                cat = escape_latex(sg.category)
-                sk_list = escape_latex(", ".join(sg.skills))
-                lines.append(f"  \\item \\textbf{{{cat}:}} {sk_list}")
+        for sg in non_empty_skills:
+            cleaned = [s.strip() for s in sg.skills if s and s.strip()]
+            cat = escape_latex(sg.category)
+            sk_list = escape_latex(", ".join(cleaned))
+            lines.append(f"  \\item \\textbf{{{cat}:}} {sk_list}")
         lines.append(r"\end{itemize}")
 
     # ── Work Experience Section ───────────────────────────────────────────────
@@ -626,16 +789,24 @@ def generate_latex(resume: ResumeData, template: TemplateType = "modern") -> str
             role_esc = escape_latex(exp.role)
             comp_esc = escape_latex(exp.company)
             loc_esc = escape_latex(exp.location)
-            date_str = escape_latex(f"{exp.start_date} -- {exp.end_date or 'Present'}")
+            raw_date = _format_date_range(exp.start_date, exp.end_date, exp.is_current).replace("–", "--")
+            date_str = escape_latex(raw_date)
 
             lines.append(r"\noindent")
             lines.append(f"\\textbf{{{role_esc}}} \\hfill {{\\small \\color{{darktext}} {date_str}}}")
-            lines.append(r"\\")
-            lines.append(f"\\textit{{{comp_esc}}}" + (f", {loc_esc}" if loc_esc else ""))
+            if comp_esc or loc_esc:
+                lines.append(r"\\")
+                if comp_esc and loc_esc:
+                    lines.append(f"\\textit{{{comp_esc}}}, {loc_esc}")
+                elif comp_esc:
+                    lines.append(f"\\textit{{{comp_esc}}}")
+                else:
+                    lines.append(loc_esc)
 
-            if exp.bullets:
+            valid_bullets = [b for b in exp.bullets if b and b.strip()]
+            if valid_bullets:
                 lines.append(r"\begin{itemize}")
-                for b in exp.bullets:
+                for b in valid_bullets:
                     lines.append(f"  \\item {escape_latex(b)}")
                 lines.append(r"\end{itemize}")
             lines.append(r"\vspace{4pt}")
@@ -651,7 +822,7 @@ def generate_latex(resume: ResumeData, template: TemplateType = "modern") -> str
             link_latex = ""
             if proj_link:
                 url_target = escape_latex_url(proj_link)
-                display_txt = escape_latex(proj_link.replace("https://", "").replace("http://", ""))
+                display_txt = escape_latex(_strip_url_scheme(proj_link))
                 link_latex = f" \\ \\href{{{url_target}}}{{\\small \\color{{accent}} \\faLink\\ {display_txt}}}"
 
             lines.append(r"\noindent")
@@ -660,13 +831,13 @@ def generate_latex(resume: ResumeData, template: TemplateType = "modern") -> str
             if proj.description:
                 lines.append(f"\\\\ {escape_latex(proj.description)}")
 
-            if proj.bullets:
+            valid_bullets = [b for b in proj.bullets if b and b.strip()]
+            if valid_bullets:
                 lines.append(r"\begin{itemize}")
-                for b in proj.bullets:
+                for b in valid_bullets:
                     lines.append(f"  \\item {escape_latex(b)}")
                 lines.append(r"\end{itemize}")
             lines.append(r"\vspace{4pt}")
-
 
     # ── Education Section ─────────────────────────────────────────────────────
     if resume.education:
@@ -675,7 +846,8 @@ def generate_latex(resume: ResumeData, template: TemplateType = "modern") -> str
             inst_esc = escape_latex(edu.institution)
             deg_esc = escape_latex(edu.degree)
             field_esc = escape_latex(edu.field_of_study) if edu.field_of_study else ""
-            date_str = escape_latex(f"{edu.start_date} -- {edu.end_date}")
+            raw_date = _format_date_range(edu.start_date, edu.end_date).replace("–", "--")
+            date_str = escape_latex(raw_date)
             gpa_str = escape_latex(f"GPA: {edu.gpa}") if edu.gpa else ""
 
             lines.append(r"\noindent")
@@ -702,21 +874,25 @@ def generate_latex(resume: ResumeData, template: TemplateType = "modern") -> str
         lines.append(r"\section*{Achievements}")
         lines.append(r"\begin{itemize}")
         for ach in resume.achievements:
-            t = (ach.title or "").strip().lstrip("–—•- ").strip()
-            d = (ach.description or "").strip().lstrip("–—•- ").strip()
-
+            t, d = _format_achievement_parts(ach.title, ach.description)
             t_esc = escape_latex(t)
             d_esc = escape_latex(d)
 
-            if d and d != t:
-                if t:
-                    lines.append(f"  \\item \\textbf{{{t_esc}}}: {d_esc}")
-                else:
-                    lines.append(f"  \\item {d_esc}")
-            elif t:
-                lines.append(f"  \\item \\textbf{{{t_esc}}}")
+            if t_esc and d_esc:
+                lines.append(f"  \\item \\textbf{{{t_esc}}}: {d_esc}")
+            elif d_esc or t_esc:
+                lines.append(f"  \\item \\textbf{{{d_esc or t_esc}}}")
         lines.append(r"\end{itemize}")
 
+    # ── Languages Section ─────────────────────────────────────────────────────
+    valid_langs = [l for l in resume.languages if l.language and l.language.strip()]
+    if valid_langs:
+        lines.append(r"\section*{Languages}")
+        lang_str = ", ".join(
+            f"{escape_latex(l.language)} ({escape_latex(l.proficiency)})" if l.proficiency else escape_latex(l.language)
+            for l in valid_langs
+        )
+        lines.append(lang_str)
 
     lines.append(r"\end{document}")
     return "\n".join(lines)
@@ -735,7 +911,7 @@ def export_resume(
     Export resume in the requested format.
     Returns (content_bytes, media_type, filename_extension).
     """
-    name_slug = (resume.personal.name or "resume").lower().replace(" ", "_")[:20]
+    name_slug = _safe_filename_slug(resume.personal.name)
 
     if format == "pdf":
         content = generate_pdf(resume, template)

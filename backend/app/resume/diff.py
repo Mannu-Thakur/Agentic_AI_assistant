@@ -87,6 +87,42 @@ def compute_resume_diff(
         elif diff_type == "modified":
             modifications += 1
 
+    def _diff_entries(sec_name: str, orig_items, new_items, format_label, diff_fields):
+        # Match by id only when every non-empty id in both lists is unique
+        orig_ids = [e.id for e in orig_items if e.id]
+        new_ids = [e.id for e in new_items if e.id]
+        use_ids = (
+            len(orig_ids) == len(orig_items)
+            and len(new_ids) == len(new_items)
+            and len(set(orig_ids)) == len(orig_ids)
+            and len(set(new_ids)) == len(new_ids)
+        )
+
+        if use_ids:
+            orig_map = {e.id: e for e in orig_items}
+            matched_ids = set()
+            for item in new_items:
+                orig_item = orig_map.get(item.id)
+                if not orig_item:
+                    diff_fields(sec_name, format_label(item), None, item)
+                    continue
+                matched_ids.add(item.id)
+                diff_fields(sec_name, format_label(item), orig_item, item)
+            for orig_item in orig_items:
+                if orig_item.id not in matched_ids:
+                    diff_fields(sec_name, format_label(orig_item), orig_item, None)
+        else:
+            for idx in range(max(len(orig_items), len(new_items))):
+                orig_item = orig_items[idx] if idx < len(orig_items) else None
+                new_item = new_items[idx] if idx < len(new_items) else None
+                label_item = new_item or orig_item
+                diff_fields(sec_name, format_label(label_item, idx), orig_item, new_item)
+
+    # Personal info (when full diff requested)
+    if not section or section == "personal":
+        for field in ("name", "email", "phone", "location", "linkedin", "github", "website", "portfolio"):
+            add_diff("personal", field, getattr(original.personal, field), getattr(tailored.personal, field))
+
     # Summary
     if not section or section == "summary":
         add_diff("summary", "text", original.summary, tailored.summary)
@@ -95,51 +131,90 @@ def compute_resume_diff(
     # Skills
     if not section or section == "skills":
         orig_skills = " | ".join(
-            f"{sg.category}: {', '.join(sg.skills)}" for sg in original.skills
+            f"{sg.category}: {', '.join(sg.skills)}" for sg in original.skills if sg.skills
         )
         new_skills = " | ".join(
-            f"{sg.category}: {', '.join(sg.skills)}" for sg in tailored.skills
+            f"{sg.category}: {', '.join(sg.skills)}" for sg in tailored.skills if sg.skills
         )
         add_diff("skills", "all", orig_skills, new_skills)
 
     # Experience
     if not section or section == "experience":
-        # Match by id or index
-        orig_exp_map = {e.id: e for e in original.experience}
-        for exp in tailored.experience:
-            orig_e = orig_exp_map.get(exp.id)
-            if not orig_e:
-                # New entry (unlikely in tailoring)
-                add_diff("experience", f"{exp.company} - {exp.role}", "", "\n".join(exp.bullets))
-                continue
-            for i, (ob, nb) in enumerate(zip(orig_e.bullets, exp.bullets)):
-                add_diff(f"experience", f"{exp.company} — bullet {i+1}", ob, nb)
-            # Extra bullets added
-            if len(exp.bullets) > len(orig_e.bullets):
-                for nb in exp.bullets[len(orig_e.bullets):]:
-                    add_diff(f"experience", f"{exp.company} — new bullet", "", nb)
-            # Bullets removed
-            elif len(orig_e.bullets) > len(exp.bullets):
-                for ob in orig_e.bullets[len(exp.bullets):]:
-                    add_diff(f"experience", f"{exp.company} — removed bullet", ob, "")
+        def _exp_label(e, idx=0):
+            return e.company or e.role or f"Position #{idx + 1}"
+
+        def _diff_exp(sec_name, label, orig_e, new_e):
+            if orig_e is None:
+                add_diff(sec_name, f"{label} - {new_e.role}".strip(" -"), "", "\n".join(new_e.bullets))
+                return
+            if new_e is None:
+                add_diff(sec_name, f"{label} - {orig_e.role}".strip(" -"), "\n".join(orig_e.bullets), "")
+                return
+            if orig_e.role != new_e.role:
+                add_diff(sec_name, f"{label} — role", orig_e.role, new_e.role)
+            if orig_e.company != new_e.company:
+                add_diff(sec_name, f"{label} — company", orig_e.company, new_e.company)
+            for i, (ob, nb) in enumerate(zip(orig_e.bullets, new_e.bullets)):
+                add_diff(sec_name, f"{label} — bullet {i+1}", ob, nb)
+            if len(new_e.bullets) > len(orig_e.bullets):
+                for nb in new_e.bullets[len(orig_e.bullets):]:
+                    add_diff(sec_name, f"{label} — new bullet", "", nb)
+            elif len(orig_e.bullets) > len(new_e.bullets):
+                for ob in orig_e.bullets[len(new_e.bullets):]:
+                    add_diff(sec_name, f"{label} — removed bullet", ob, "")
+
+        _diff_entries("experience", original.experience, tailored.experience, _exp_label, _diff_exp)
 
     # Projects
     if not section or section == "projects":
-        orig_proj_map = {p.id: p for p in original.projects}
-        for proj in tailored.projects:
-            orig_p = orig_proj_map.get(proj.id)
-            if not orig_p:
-                add_diff("projects", proj.name, "", proj.description)
-                continue
-            add_diff("projects", f"{proj.name} — description", orig_p.description, proj.description)
-            for i, (ob, nb) in enumerate(zip(orig_p.bullets, proj.bullets)):
-                add_diff("projects", f"{proj.name} — bullet {i+1}", ob, nb)
-            if len(proj.bullets) > len(orig_p.bullets):
-                for nb in proj.bullets[len(orig_p.bullets):]:
-                    add_diff("projects", f"{proj.name} — new bullet", "", nb)
-            elif len(orig_p.bullets) > len(proj.bullets):
-                for ob in orig_p.bullets[len(proj.bullets):]:
-                    add_diff("projects", f"{proj.name} — removed bullet", ob, "")
+        def _proj_label(p, idx=0):
+            return p.name or f"Project #{idx + 1}"
+
+        def _diff_proj(sec_name, label, orig_p, new_p):
+            if orig_p is None:
+                add_diff(sec_name, label, "", new_p.description or "\n".join(new_p.bullets))
+                return
+            if new_p is None:
+                add_diff(sec_name, label, orig_p.description or "\n".join(orig_p.bullets), "")
+                return
+            add_diff(sec_name, f"{label} — description", orig_p.description, new_p.description)
+            for i, (ob, nb) in enumerate(zip(orig_p.bullets, new_p.bullets)):
+                add_diff(sec_name, f"{label} — bullet {i+1}", ob, nb)
+            if len(new_p.bullets) > len(orig_p.bullets):
+                for nb in new_p.bullets[len(orig_p.bullets):]:
+                    add_diff(sec_name, f"{label} — new bullet", "", nb)
+            elif len(orig_p.bullets) > len(new_p.bullets):
+                for ob in orig_p.bullets[len(new_p.bullets):]:
+                    add_diff(sec_name, f"{label} — removed bullet", ob, "")
+
+        _diff_entries("projects", original.projects, tailored.projects, _proj_label, _diff_proj)
+
+    # Education, Certifications, Achievements, Languages (when full diff requested)
+    if not section or section == "education":
+        orig_edu = "\n".join(
+            f"{e.institution} — {e.degree} {e.field_of_study} ({e.start_date}-{e.end_date}) {e.gpa}".strip()
+            for e in original.education
+        )
+        new_edu = "\n".join(
+            f"{e.institution} — {e.degree} {e.field_of_study} ({e.start_date}-{e.end_date}) {e.gpa}".strip()
+            for e in tailored.education
+        )
+        add_diff("education", "entries", orig_edu, new_edu)
+
+    if not section or section == "certifications":
+        orig_certs = "\n".join(f"{c.name} — {c.issuer} ({c.date})".strip() for c in original.certifications)
+        new_certs = "\n".join(f"{c.name} — {c.issuer} ({c.date})".strip() for c in tailored.certifications)
+        add_diff("certifications", "entries", orig_certs, new_certs)
+
+    if not section or section == "achievements":
+        orig_ach = "\n".join(f"{a.title}: {a.description}".strip(": ") for a in original.achievements)
+        new_ach = "\n".join(f"{a.title}: {a.description}".strip(": ") for a in tailored.achievements)
+        add_diff("achievements", "entries", orig_ach, new_ach)
+
+    if not section or section == "languages":
+        orig_lang = ", ".join(f"{l.language} ({l.proficiency})" if l.proficiency else l.language for l in original.languages)
+        new_lang = ", ".join(f"{l.language} ({l.proficiency})" if l.proficiency else l.language for l in tailored.languages)
+        add_diff("languages", "entries", orig_lang, new_lang)
 
     total = additions + removals + modifications
     change_pct = round((total / max(evaluated_fields, 1)) * 100, 1)

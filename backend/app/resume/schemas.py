@@ -96,6 +96,7 @@ class AnalyzeResumeResponse(BaseModel):
     section_confidences: dict[str, float] = Field(default_factory=dict)
     raw_text_length: int = 0
     parsing_method: str = ""    # "pdf_native", "pdf_ocr", "docx"
+    resume_layout: str = ""     # "single_column", "two_column", "scanned_document"
 
 
 class AnalyzeJDResponse(BaseModel):

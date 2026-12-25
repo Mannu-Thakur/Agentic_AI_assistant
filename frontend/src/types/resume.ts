@@ -30,6 +30,7 @@ export interface ProjectEntry {
   technologies: string[];
   url: string;
   github_url: string;
+  link?: string;
   bullets: string[];
   start_date: string;
   end_date: string;

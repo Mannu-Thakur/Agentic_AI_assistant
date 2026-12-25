@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from app.resume.models import ResumeData, JDAnalysis, SkillGroup, ExperienceEntry, ProjectEntry
 from app.resume.schemas import TailorResumeRequest, TailorResumeResponse, SuggestionResult
@@ -16,9 +16,18 @@ from app.resume.prompts import (
     TAILOR_SKILLS_USER, TAILOR_EXPERIENCE_USER, TAILOR_PROJECTS_USER,
     SUGGESTION_PROMPTS
 )
-from app.resume.llm import call_llm_json
+from app.resume.llm import call_llm_json, last_model_used
+from app.resume.ats import _STRONG_ACTION_VERBS, _term_in_text
 
 logger = logging.getLogger("app.resume.services")
+
+
+_WEAK_VERB_PREFIXES = [
+    (re.compile(r"^(?:was\s+)?responsible\s+for\s+", re.I), ["Owned", "Led", "Managed", "Directed", "Drove"]),
+    (re.compile(r"^(?:helped\s+(?:with|to|in)|assisted\s+(?:with|in))\s+", re.I), ["Supported", "Engineered", "Delivered", "Streamlined", "Accelerated"]),
+    (re.compile(r"^(?:worked\s+on|was\s+involved\s+in|participated\s+in|contributed\s+to)\s+", re.I), ["Developed", "Built", "Implemented", "Executed", "Delivered"]),
+    (re.compile(r"^(?:dealt\s+with|handled|tasked\s+with)\s+", re.I), ["Resolved", "Managed", "Streamlined", "Optimized", "Orchestrated"]),
+]
 
 
 def _rule_based_tailor_fallback(resume: ResumeData, jd: JDAnalysis, section: str, style: str) -> ResumeData:
@@ -56,7 +65,20 @@ def _number_claims(text: str) -> set[str]:
     return {match.replace(",", "") for match in re.findall(r"\b\d[\d,]*(?:\.\d+)?%?\b", text or "")}
 
 
-def _preserve_source_facts(source: ResumeData, tailored: ResumeData, jd: JDAnalysis) -> ResumeData:
+def _strip_none_recursive(obj):
+    if isinstance(obj, dict):
+        return {k: _strip_none_recursive(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, list):
+        return [_strip_none_recursive(v) for v in obj if v is not None]
+    return obj
+
+
+def _preserve_source_facts(
+    source: ResumeData,
+    tailored: ResumeData,
+    jd: JDAnalysis,
+    allow_bullet_reduction: bool = False,
+) -> ResumeData:
     """Reject model-created entities, contact changes, and unsupported metrics."""
     tailored.personal = source.personal.model_copy(deep=True)
 
@@ -82,7 +104,7 @@ def _preserve_source_facts(source: ResumeData, tailored: ResumeData, jd: JDAnaly
             allowed = list(dict.fromkeys(
                 skill_evidence[skill.strip().casefold()]
                 for skill in group.skills
-                if skill.strip().casefold() in skill_evidence
+                if skill and skill.strip().casefold() in skill_evidence
             ))
             if allowed:
                 filtered_groups.append(SkillGroup(category=group.category, skills=allowed))
@@ -101,21 +123,31 @@ def _preserve_source_facts(source: ResumeData, tailored: ResumeData, jd: JDAnaly
             updated.technologies = list(original.technologies)
             source_numbers = _number_claims(" ".join(original.bullets))
             added_numbers = _number_claims(" ".join(updated.bullets)) - source_numbers
-            if not original.bullets or len(updated.bullets) != len(original.bullets) or added_numbers:
+            len_ok = (
+                (1 <= len(updated.bullets) <= len(original.bullets))
+                if allow_bullet_reduction
+                else (len(updated.bullets) == len(original.bullets))
+            )
+            if not original.bullets or not len_ok or added_numbers:
                 updated.bullets = list(original.bullets)
 
     if not source.projects or len(tailored.projects) != len(source.projects):
         tailored.projects = [project.model_copy(deep=True) for project in source.projects]
     else:
         for original, updated in zip(source.projects, tailored.projects):
-            for field in ("id", "name", "url", "github_url", "start_date", "end_date"):
+            for field in ("id", "name", "url", "github_url", "link", "start_date", "end_date"):
                 setattr(updated, field, getattr(original, field))
             updated.technologies = list(original.technologies)
             if not original.description or _number_claims(updated.description) - _number_claims(original.description):
                 updated.description = original.description
             source_numbers = _number_claims(" ".join(original.bullets))
             added_numbers = _number_claims(" ".join(updated.bullets)) - source_numbers
-            if not original.bullets or len(updated.bullets) != len(original.bullets) or added_numbers:
+            len_ok = (
+                (len(updated.bullets) <= len(original.bullets))
+                if allow_bullet_reduction
+                else (len(updated.bullets) == len(original.bullets))
+            )
+            if not original.bullets or not len_ok or added_numbers:
                 updated.bullets = list(original.bullets)
 
     # These sections are not requested for rewriting and must remain grounded.
@@ -127,45 +159,172 @@ def _preserve_source_facts(source: ResumeData, tailored: ResumeData, jd: JDAnaly
     tailored.headline = source.headline or jd.role or tailored.headline
     return tailored
 
-def _rule_based_suggestion_fallback(resume: ResumeData, suggestion_type: str, jd: Optional[JDAnalysis]) -> ResumeData:
+
+def _dedupe_skills_and_bullets(resume: ResumeData) -> Tuple[ResumeData, int]:
+    """Remove duplicate skills across groups and duplicate bullets within entries."""
+    removed = 0
+    seen_skills: set[str] = set()
+    new_groups: List[SkillGroup] = []
+    for sg in resume.skills:
+        kept = []
+        for s in sg.skills:
+            clean = (s or "").strip()
+            key = clean.casefold()
+            if not clean:
+                continue
+            if key in seen_skills:
+                removed += 1
+                continue
+            seen_skills.add(key)
+            kept.append(clean)
+        if kept:
+            new_groups.append(SkillGroup(category=sg.category, skills=kept))
+    resume.skills = new_groups
+
+    for exp in resume.experience:
+        seen_b: set[str] = set()
+        kept_b = []
+        for b in exp.bullets:
+            clean_b = re.sub(r"\s+", " ", (b or "").strip().lstrip("•-–—·* ").strip())
+            key = clean_b.casefold()
+            if not clean_b:
+                continue
+            if key in seen_b:
+                removed += 1
+                continue
+            seen_b.add(key)
+            kept_b.append(clean_b)
+        exp.bullets = kept_b
+
+    for proj in resume.projects:
+        seen_b = set()
+        kept_b = []
+        for b in proj.bullets:
+            clean_b = re.sub(r"\s+", " ", (b or "").strip().lstrip("•-–—·* ").strip())
+            key = clean_b.casefold()
+            if not clean_b:
+                continue
+            if key in seen_b:
+                removed += 1
+                continue
+            seen_b.add(key)
+            kept_b.append(clean_b)
+        proj.bullets = kept_b
+
+    return resume, removed
+
+
+def _add_evidenced_jd_skills(resume: ResumeData, jd: Optional[JDAnalysis]) -> List[str]:
+    if not jd:
+        return []
+    existing = {s.strip().casefold() for sg in resume.skills for s in sg.skills if s.strip()}
+    source_evidence = " ".join(
+        [resume.summary]
+        + [bullet for entry in resume.experience for bullet in entry.bullets]
+        + [tech for entry in resume.experience for tech in entry.technologies]
+        + [project.description for project in resume.projects]
+        + [bullet for project in resume.projects for bullet in project.bullets]
+        + [tech for project in resume.projects for tech in project.technologies]
+    ).lower()
+
+    candidates = jd.required_skills + jd.technologies
+    missing: List[str] = []
+    seen_new: set[str] = set()
+    for skill in candidates:
+        clean = (skill or "").strip()
+        key = clean.casefold()
+        if not clean or key in existing or key in seen_new:
+            continue
+        if _term_in_text(clean, source_evidence):
+            seen_new.add(key)
+            missing.append(clean)
+
+    if missing:
+        to_add = missing[:5]
+        if resume.skills:
+            resume.skills[0].skills.extend(to_add)
+        else:
+            resume.skills = [SkillGroup(category="Technical Skills", skills=to_add)]
+        return to_add
+    return []
+
+
+def _rule_based_suggestion_fallback(
+    resume: ResumeData,
+    suggestion_type: str,
+    jd: Optional[JDAnalysis],
+) -> Tuple[ResumeData, str]:
     """Deterministic fallback suggestion application when LLM API providers are unavailable."""
     updated = resume.model_copy(deep=True)
 
-    if suggestion_type == "add_missing_skills" and jd:
-        existing = {s.lower() for sg in updated.skills for s in sg.skills}
-        source_evidence = " ".join(
-            [resume.summary]
-            + [bullet for entry in resume.experience for bullet in entry.bullets]
-            + [tech for entry in resume.experience for tech in entry.technologies]
-            + [project.description for project in resume.projects]
-            + [bullet for project in resume.projects for bullet in project.bullets]
-            + [tech for project in resume.projects for tech in project.technologies]
-        ).casefold()
-        req_skills = jd.required_skills or []
-        techs = jd.technologies or []
-        missing = [
-            skill for skill in dict.fromkeys(req_skills + techs)
-            if skill.casefold() not in existing and skill.casefold() in source_evidence
-        ]
-        if missing:
-            if updated.skills:
-                updated.skills[0].skills.extend(missing[:5])
-            else:
-                updated.skills = [SkillGroup(category="Technical Skills", skills=missing[:5])]
+    if suggestion_type == "add_missing_skills":
+        added = _add_evidenced_jd_skills(updated, jd)
+        if added:
+            return updated, f"Added evidenced JD skills via deterministic matcher: {', '.join(added)}"
+        return updated, "No additional JD skills were explicitly evidenced in your resume (LLM unavailable for deeper rewrite)."
 
-    elif suggestion_type == "improve_action_verbs":
-        strong_verbs = ["Architected", "Spearheaded", "Optimized", "Engineered", "Launched"]
-        for i, exp in enumerate(updated.experience):
+    if suggestion_type == "improve_action_verbs":
+        replacements = 0
+        for exp in updated.experience:
             new_bullets = []
             for b_idx, bullet in enumerate(exp.bullets):
-                words = bullet.split()
-                if words and not words[0].endswith("ed"):
-                    verb = strong_verbs[b_idx % len(strong_verbs)]
-                    bullet = f"{verb} {bullet[0].lower() + bullet[1:] if len(bullet) > 1 else bullet}"
-                new_bullets.append(bullet)
+                clean = (bullet or "").strip()
+                first_word = clean.lstrip("•-–—·* ").split()[0].lower().rstrip(".,;:") if clean.lstrip("•-–—·* ").split() else ""
+                if not clean or first_word in _STRONG_ACTION_VERBS:
+                    new_bullets.append(clean)
+                    continue
+                replaced = False
+                for pattern, verbs in _WEAK_VERB_PREFIXES:
+                    m = pattern.match(clean)
+                    if m:
+                        rest = clean[m.end():].strip()
+                        if rest:
+                            verb = verbs[(b_idx + replacements) % len(verbs)]
+                            new_bullets.append(f"{verb} {rest}")
+                            replacements += 1
+                            replaced = True
+                            break
+                if not replaced:
+                    new_bullets.append(clean)
             exp.bullets = new_bullets
+        if replacements:
+            return updated, f"Replaced {replacements} weak action-verb phrase(s) with strong verbs."
+        return updated, "Bullets already use strong verbs or require an LLM key for full rewriting."
 
-    return updated
+    if suggestion_type == "remove_repetition":
+        updated, removed = _dedupe_skills_and_bullets(updated)
+        if removed:
+            return updated, f"Removed {removed} duplicate skill/bullet entr{'y' if removed == 1 else 'ies'}."
+        return updated, "No exact duplicate skills or bullets found (connect an LLM key to rephrase similar wording)."
+
+    if suggestion_type == "improve_ats":
+        updated, removed = _dedupe_skills_and_bullets(updated)
+        added = _add_evidenced_jd_skills(updated, jd)
+        notes = []
+        if removed:
+            notes.append(f"removed {removed} duplicate(s)")
+        if added:
+            notes.append(f"added evidenced skills: {', '.join(added)}")
+        if jd:
+            relevant = {v.casefold() for v in (jd.required_skills + jd.technologies + jd.keywords)}
+            for group in updated.skills:
+                reordered = sorted(
+                    dict.fromkeys(group.skills),
+                    key=lambda v: (v.casefold() not in relevant, v.casefold()),
+                )
+                if reordered != group.skills:
+                    group.skills = reordered
+                    if "prioritized JD-relevant skills" not in notes:
+                        notes.append("prioritized JD-relevant skills")
+            if not updated.headline and jd.role:
+                updated.headline = jd.role
+                notes.append("aligned headline to target role")
+        if notes:
+            return updated, f"ATS cleanup complete: {', '.join(notes)}."
+        return updated, "Resume formatting is already clean (connect an LLM key for deeper ATS phrasing optimization)."
+
+    label = suggestion_type.replace("_", " ").title()
+    return updated, f"{label} requires an active LLM provider key; resume kept unchanged to preserve factual accuracy."
 
 
 def _unwrap_resume_json(data: dict) -> dict:
@@ -183,7 +342,10 @@ def _unwrap_resume_json(data: dict) -> dict:
 class ResumeService:
 
     @staticmethod
-    async def tailor_resume(req: TailorResumeRequest) -> TailorResumeResponse:
+    async def tailor_resume(
+        req: TailorResumeRequest,
+        api_keys: Optional[Dict[str, str]] = None,
+    ) -> TailorResumeResponse:
         """
         Tailor a resume based on JDAnalysis and target section/style.
         Only modifies content text; never raw formatting or layout.
@@ -197,13 +359,18 @@ class ResumeService:
         from app.core.config import settings
         model_used = req.model or settings.GEMINI_MODEL
 
-        role = jd.role or "Senior Full Stack AI Engineer"
+        role = jd.role or "Target Role"
         company = jd.company or "Target Company"
         required_skills = jd.required_skills or []
         keywords = jd.keywords or []
         technologies = jd.technologies or []
-        experience_level = jd.experience_level or "Mid"
+        experience_level = jd.experience_level or "Unspecified"
 
+        llm_kwargs = {"api_key": req.api_key, "model": req.model}
+        if api_keys:
+            llm_kwargs["api_keys"] = api_keys
+
+        last_model_used.set("")
         try:
             if section == "all":
                 prompt = TAILOR_ALL_USER.format(
@@ -218,10 +385,9 @@ class ResumeService:
                 result = await call_llm_json(
                     system=TAILOR_SYSTEM,
                     user=prompt,
-                    api_key=req.api_key,
-                    model=req.model,
+                    **llm_kwargs,
                 )
-                unwrapped = _unwrap_resume_json(result)
+                unwrapped = _strip_none_recursive(_unwrap_resume_json(result))
                 tailored = ResumeData(**unwrapped)
                 changes_summary.append(f"Tailored entire resume with style: {style}")
 
@@ -237,15 +403,13 @@ class ResumeService:
                 result = await call_llm_json(
                     system=TAILOR_SYSTEM,
                     user=prompt,
-                    api_key=req.api_key,
-                    model=req.model,
+                    **llm_kwargs,
                 )
                 tailored = resume.model_copy(deep=True)
                 unwrapped = _unwrap_resume_json(result)
-                if "summary" in unwrapped:
-                    tailored.summary = unwrapped["summary"]
-                elif "summary" in result:
-                    tailored.summary = result["summary"]
+                raw_sum = unwrapped.get("summary") if "summary" in unwrapped else result.get("summary")
+                if isinstance(raw_sum, str):
+                    tailored.summary = raw_sum
                 changes_summary.append("Tailored professional summary")
 
             elif section == "skills":
@@ -258,14 +422,17 @@ class ResumeService:
                 result = await call_llm_json(
                     system=TAILOR_SYSTEM,
                     user=prompt,
-                    api_key=req.api_key,
-                    model=req.model,
+                    **llm_kwargs,
                 )
                 tailored = resume.model_copy(deep=True)
                 unwrapped = _unwrap_resume_json(result)
                 skills_raw = unwrapped.get("skills") or result.get("skills")
                 if skills_raw and isinstance(skills_raw, list):
-                    tailored.skills = [SkillGroup(**sg) for sg in skills_raw if isinstance(sg, dict)]
+                    tailored.skills = [
+                        SkillGroup(**_strip_none_recursive(sg))
+                        for sg in skills_raw
+                        if isinstance(sg, dict)
+                    ]
                 changes_summary.append("Optimized skills section for JD keywords")
 
             elif section == "experience":
@@ -279,14 +446,17 @@ class ResumeService:
                 result = await call_llm_json(
                     system=TAILOR_SYSTEM,
                     user=prompt,
-                    api_key=req.api_key,
-                    model=req.model,
+                    **llm_kwargs,
                 )
                 tailored = resume.model_copy(deep=True)
                 unwrapped = _unwrap_resume_json(result)
                 exp_raw = unwrapped.get("experience") or result.get("experience")
                 if exp_raw and isinstance(exp_raw, list):
-                    tailored.experience = [ExperienceEntry(**exp) for exp in exp_raw if isinstance(exp, dict)]
+                    tailored.experience = [
+                        ExperienceEntry(**_strip_none_recursive(exp))
+                        for exp in exp_raw
+                        if isinstance(exp, dict)
+                    ]
                 changes_summary.append(f"Enhanced experience bullet points ({style})")
 
             elif section == "projects":
@@ -299,17 +469,24 @@ class ResumeService:
                 result = await call_llm_json(
                     system=TAILOR_SYSTEM,
                     user=prompt,
-                    api_key=req.api_key,
-                    model=req.model,
+                    **llm_kwargs,
                 )
                 tailored = resume.model_copy(deep=True)
                 unwrapped = _unwrap_resume_json(result)
                 proj_raw = unwrapped.get("projects") or result.get("projects")
                 if proj_raw and isinstance(proj_raw, list):
-                    tailored.projects = [ProjectEntry(**proj) for proj in proj_raw if isinstance(proj, dict)]
+                    tailored.projects = [
+                        ProjectEntry(**_strip_none_recursive(proj))
+                        for proj in proj_raw
+                        if isinstance(proj, dict)
+                    ]
                 changes_summary.append("Refined project descriptions and tech stacks")
             else:
                 tailored = resume
+
+            served_model = last_model_used.get()
+            if served_model:
+                model_used = served_model
         except Exception as exc:
             logger.warning(f"[ResumeService] LLM tailoring unavailable ({exc}). Using deterministic fallback.")
             tailored = _rule_based_tailor_fallback(resume, jd, section, style)
@@ -323,6 +500,7 @@ class ResumeService:
             changes_summary=changes_summary,
             model_used=model_used,
         )
+
     @staticmethod
     async def apply_suggestion(
         resume: ResumeData,
@@ -330,11 +508,16 @@ class ResumeService:
         jd: Optional[JDAnalysis] = None,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
+        api_keys: Optional[Dict[str, str]] = None,
     ) -> SuggestionResult:
         """Apply a one-click AI suggestion to the resume."""
         template_str = SUGGESTION_PROMPTS.get(suggestion_type)
         if not template_str:
             raise ValueError(f"Unknown suggestion type: {suggestion_type}")
+
+        llm_kwargs = {"api_key": api_key, "model": model}
+        if api_keys:
+            llm_kwargs["api_keys"] = api_keys
 
         try:
             prompt = template_str.format(
@@ -346,17 +529,22 @@ class ResumeService:
             result = await call_llm_json(
                 system=TAILOR_SYSTEM,
                 user=prompt,
-                api_key=api_key,
-                model=model,
+                **llm_kwargs,
             )
 
-            updated_resume = ResumeData(**_unwrap_resume_json(result))
-            updated_resume = _preserve_source_facts(resume, updated_resume, jd or JDAnalysis())
+            unwrapped = _strip_none_recursive(_unwrap_resume_json(result))
+            updated_resume = ResumeData(**unwrapped)
+            updated_resume = _preserve_source_facts(
+                resume,
+                updated_resume,
+                jd or JDAnalysis(),
+                allow_bullet_reduction=(suggestion_type == "reduce_to_one_page"),
+            )
             changes = [f"Applied AI suggestion: {suggestion_type.replace('_', ' ').title()}"]
         except Exception as exc:
             logger.warning(f"[ResumeService] LLM suggestion unavailable ({exc}). Using deterministic fallback.")
-            updated_resume = _rule_based_suggestion_fallback(resume, suggestion_type, jd)
-            changes = [f"Applied suggestion ({suggestion_type.replace('_', ' ').title()}) via fallback"]
+            updated_resume, note = _rule_based_suggestion_fallback(resume, suggestion_type, jd)
+            changes = [note]
 
         return SuggestionResult(
             updated_resume=updated_resume,

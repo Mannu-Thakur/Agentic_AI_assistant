@@ -1,19 +1,51 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   CheckCircle2, AlertTriangle, ArrowRight, User, FileText,
-  GraduationCap, Code, Briefcase, FolderGit2, Trophy, Award, Languages as LangIcon, Edit3, Cpu, Layout
+  GraduationCap, Code, Briefcase, FolderGit2, Trophy, Award, Languages as LangIcon, Edit3, Cpu, Layout, X
 } from 'lucide-react';
 import { useResumeStore } from '../../store/resumeStore';
+
+const PARSER_LABELS: Record<string, string> = {
+  pdf_layout_pymupdf: 'PyMuPDF Hybrid',
+  pdf_native_fallback: 'PyPDF Native',
+  pdf_native_sparse: 'PDF Native (Sparse)',
+  pdf_ocr: 'PDF OCR',
+  docx: 'DOCX Native',
+  txt: 'Plain Text',
+  image_ocr: 'Image OCR',
+};
+
+const LAYOUT_LABELS: Record<string, string> = {
+  single_column: 'Single Column',
+  two_column: 'Two Column',
+  scanned_document: 'Scanned Document',
+  image_document: 'Image Document',
+};
+
+const formatFieldName = (field: string) =>
+  field.replace(/\./g, ' ').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 
 export const ReviewStep: React.FC = () => {
   const {
     currentResume, updateResume, parseConfidence, sectionConfidences,
-    lowConfidenceFields, setStep, setShowReviewModal
+    lowConfidenceFields, parsingMethod, resumeLayout, setStep, setShowReviewModal
   } = useResumeStore();
 
   const [activeTab, setActiveTab] = useState<'overview' | 'edit'>('overview');
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowReviewModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setShowReviewModal]);
+
   const confidencePercent = Math.round(parseConfidence * 100);
+  const totalSkills = currentResume.skills.reduce((acc, g) => acc + g.skills.length, 0);
+  const summaryWords = currentResume.summary.trim() ? currentResume.summary.trim().split(/\s+/).length : 0;
+  const parserLabel = PARSER_LABELS[parsingMethod] || parsingMethod || 'Document Parser';
+  const layoutLabel = LAYOUT_LABELS[resumeLayout] || resumeLayout || 'Single Column';
 
   const getConfidence = (key: string, isPresent: boolean, defaultHigh: number = 0.95) => {
     if (!isPresent) return 0;
@@ -23,6 +55,15 @@ export const ReviewStep: React.FC = () => {
     return Math.round(defaultHigh * 100);
   };
 
+  const personalFieldCount = [
+    currentResume.personal.name,
+    currentResume.personal.email,
+    currentResume.personal.phone,
+    currentResume.personal.location,
+    currentResume.personal.linkedin,
+    currentResume.personal.github,
+  ].filter(Boolean).length;
+
   const sectionsList = [
     {
       key: 'personal',
@@ -30,15 +71,15 @@ export const ReviewStep: React.FC = () => {
       icon: User,
       present: Boolean(currentResume.personal.name || currentResume.personal.email),
       confidence: getConfidence('personal', Boolean(currentResume.personal.name || currentResume.personal.email), 0.95),
-      count: [currentResume.personal.name, currentResume.personal.email, currentResume.personal.phone].filter(Boolean).length + ' fields'
+      count: `${personalFieldCount} of 6 fields`
     },
     {
       key: 'summary',
       name: 'Professional Summary',
       icon: FileText,
-      present: Boolean(currentResume.summary),
-      confidence: getConfidence('summary', Boolean(currentResume.summary), 0.9),
-      count: currentResume.summary ? `${currentResume.summary.split(' ').length} words` : 'Empty'
+      present: summaryWords > 0,
+      confidence: getConfidence('summary', summaryWords > 0, 0.9),
+      count: summaryWords > 0 ? `${summaryWords} words` : 'Empty'
     },
     {
       key: 'education',
@@ -52,9 +93,11 @@ export const ReviewStep: React.FC = () => {
       key: 'skills',
       name: 'Skills (9 Categories)',
       icon: Code,
-      present: currentResume.skills.length > 0,
-      confidence: getConfidence('skills', currentResume.skills.length > 0, 0.98),
-      count: `${currentResume.skills.reduce((acc, g) => acc + g.skills.length, 0)} skills across ${currentResume.skills.length} categories`
+      present: totalSkills > 0,
+      confidence: getConfidence('skills', totalSkills > 0, 0.98),
+      count: totalSkills > 0
+        ? `${totalSkills} skills across ${currentResume.skills.filter((g) => g.skills.length > 0).length} categories`
+        : 'Empty'
     },
     {
       key: 'experience',
@@ -107,20 +150,20 @@ export const ReviewStep: React.FC = () => {
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
       <div className="bg-card border border-border rounded-3xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
         {/* Header */}
-        <div className="p-6 border-b border-border flex items-center justify-between bg-gradient-to-r from-violet-950/40 via-background to-indigo-950/40">
+        <div className="p-6 border-b border-border flex flex-wrap items-center justify-between gap-4 bg-gradient-to-r from-violet-950/40 via-background to-indigo-950/40">
           <div>
-            <div className="flex items-center space-x-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center space-x-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 <span>Document AI Extraction Complete</span>
               </span>
               <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-violet-500/10 text-violet-400 border border-violet-500/20 flex items-center space-x-1">
                 <Cpu className="w-3.5 h-3.5" />
-                <span>Parser: PyMuPDF Hybrid</span>
+                <span>Parser: {parserLabel}</span>
               </span>
               <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 flex items-center space-x-1">
                 <Layout className="w-3.5 h-3.5" />
-                <span>Layout: Single Column</span>
+                <span>Layout: {layoutLabel}</span>
               </span>
             </div>
             <h2 className="text-2xl font-bold mt-2 bg-clip-text text-transparent bg-gradient-to-r from-violet-400 via-indigo-300 to-cyan-400">
@@ -141,6 +184,13 @@ export const ReviewStep: React.FC = () => {
             >
               <span>Confirm & Target Job</span>
               <ArrowRight className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => setShowReviewModal(false)}
+              className="p-2 rounded-xl border border-border bg-secondary/50 hover:bg-secondary text-muted-foreground hover:text-foreground transition-all"
+              aria-label="Close verification modal"
+            >
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
@@ -172,7 +222,7 @@ export const ReviewStep: React.FC = () => {
               <AlertTriangle className="w-5 h-5 shrink-0 text-amber-400" />
               <div>
                 <span className="font-bold">Attention Required: </span>
-                Some fields had sparse data: {lowConfidenceFields.join(', ')}. Please verify or complete in inline edit.
+                Some fields had sparse data: {lowConfidenceFields.map(formatFieldName).join(', ')}. Please verify or complete in inline edit.
               </div>
             </div>
           )}
@@ -280,6 +330,27 @@ export const ReviewStep: React.FC = () => {
                       type="text"
                       value={currentResume.personal.github}
                       onChange={(e) => updateResume((r) => ({ ...r, personal: { ...r.personal, github: e.target.value } }))}
+                      className="w-full px-3 py-2 rounded-xl bg-secondary border border-border text-foreground focus:outline-none focus:border-violet-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-muted-foreground block mb-1">Target Headline</label>
+                    <input
+                      type="text"
+                      value={currentResume.headline}
+                      onChange={(e) => updateResume((r) => ({ ...r, headline: e.target.value }))}
+                      className="w-full px-3 py-2 rounded-xl bg-secondary border border-border text-foreground focus:outline-none focus:border-violet-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-muted-foreground block mb-1">Website / Portfolio</label>
+                    <input
+                      type="text"
+                      value={currentResume.personal.website || currentResume.personal.portfolio}
+                      onChange={(e) => updateResume((r) => ({
+                        ...r,
+                        personal: { ...r.personal, website: e.target.value, portfolio: e.target.value },
+                      }))}
                       className="w-full px-3 py-2 rounded-xl bg-secondary border border-border text-foreground focus:outline-none focus:border-violet-500"
                     />
                   </div>

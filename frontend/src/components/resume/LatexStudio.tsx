@@ -1,11 +1,25 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Code, Play, RefreshCw, Download, Copy, Check, ExternalLink,
   FileCode, Eye, AlertCircle, Zap, Layers
 } from 'lucide-react';
 import { useResumeStore } from '../../store/resumeStore';
 import { resumeApi } from '../../services/resumeApi';
-import { TemplateType } from '../../types/resume';
+import { TemplateType, ResumeData } from '../../types/resume';
+
+const safeSlug = (name: string) =>
+  (name || 'resume').toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 30) || 'resume';
+
+const hasResumeContent = (r: ResumeData) =>
+  Boolean(
+    r.personal.name?.trim() ||
+    r.personal.email?.trim() ||
+    r.summary?.trim() ||
+    r.experience.length > 0 ||
+    r.projects.length > 0 ||
+    r.education.length > 0 ||
+    r.skills.some((g) => g.skills.length > 0)
+  );
 
 const DEFAULT_LATEX_SAMPLE = `\\documentclass[10pt,a4paper]{article}
 \\usepackage[utf8]{inputenc}
@@ -32,7 +46,7 @@ const DEFAULT_LATEX_SAMPLE = `\\documentclass[10pt,a4paper]{article}
 \\begin{center}
 {\\Huge \\bfseries \\color{primary} Alex Morgan}\\\\[4pt]
 {\\large \\color{accent} \\textit{Senior Full Stack Engineer}} \\\\[6pt]
-{\\small \\color{darktext} alex.morgan@email.com \\ \\$\\cdot\\$ \\ +1 (555) 019-2834 \\ \\$\\cdot\\$ \\ San Francisco, CA \\ \\$\\cdot\\$ \\ \\href{https://linkedin.com/in/alexmorgan}{linkedin.com/in/alexmorgan} \\ \\$\\cdot\\$ \\ \\href{https://github.com/alexmorgan}{github.com/alexmorgan}}
+{\\small \\color{darktext} alex.morgan@email.com \\ $\\cdot$ \\ +1 (555) 019-2834 \\ $\\cdot$ \\ San Francisco, CA \\ $\\cdot$ \\ \\href{https://linkedin.com/in/alexmorgan}{linkedin.com/in/alexmorgan} \\ $\\cdot$ \\ \\href{https://github.com/alexmorgan}{github.com/alexmorgan}}
 \\end{center}
 \\vspace{-6pt}
 
@@ -88,6 +102,7 @@ export const LatexStudio: React.FC = () => {
   const { currentResume, setResumeData, selectedTemplate, setTemplate, recomputeATS } = useResumeStore();
 
   const [latexCode, setLatexCode] = useState<string>(DEFAULT_LATEX_SAMPLE);
+  const [isDirty, setIsDirty] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isCompiling, setIsCompiling] = useState<boolean>(false);
   const [isParsing, setIsParsing] = useState<boolean>(false);
@@ -96,8 +111,23 @@ export const LatexStudio: React.FC = () => {
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'info' | 'success' | 'error'; text: string } | null>(null);
 
-  // Auto-generate initial LaTeX code from current resume state if empty
+  const lineNumRef = useRef<HTMLDivElement>(null);
+  const pdfUrlRef = useRef<string | null>(null);
+
   useEffect(() => {
+    pdfUrlRef.current = pdfBlobUrl;
+  }, [pdfBlobUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (pdfUrlRef.current) URL.revokeObjectURL(pdfUrlRef.current);
+    };
+  }, []);
+
+  // Only auto-sync from resume state if the user has NOT edited the LaTeX buffer directly
+  // AND there is actual resume content (otherwise keep the helpful editable sample).
+  useEffect(() => {
+    if (isDirty || !hasResumeContent(currentResume)) return;
     let isMounted = true;
     const fetchInitialLatex = async () => {
       setIsLoading(true);
@@ -116,9 +146,9 @@ export const LatexStudio: React.FC = () => {
       }
     };
 
-    fetchInitialLatex();
+    void fetchInitialLatex();
     return () => { isMounted = false; };
-  }, [selectedTemplate, currentResume]);
+  }, [selectedTemplate, currentResume, isDirty]);
 
   // Sync from current Resume Store data
   const handleSyncFromResume = async () => {
@@ -130,6 +160,7 @@ export const LatexStudio: React.FC = () => {
         template: selectedTemplate,
       });
       setLatexCode(res.latex_code);
+      setIsDirty(false);
       setStatusMessage({ type: 'success', text: 'LaTeX code generated from current resume state!' });
     } catch (err: any) {
       setStatusMessage({ type: 'error', text: `Failed to sync resume data: ${err.message}` });
@@ -144,6 +175,8 @@ export const LatexStudio: React.FC = () => {
     setIsParsing(true);
     setStatusMessage(null);
     try {
+      // Mark dirty first so updating currentResume never overwrites the user's custom LaTeX buffer
+      setIsDirty(true);
       const res = await resumeApi.parseLatex(latexCode);
       if (res.resume) {
         setResumeData(res.resume);
@@ -168,12 +201,15 @@ export const LatexStudio: React.FC = () => {
         template: selectedTemplate,
       });
       const url = URL.createObjectURL(blob);
-      setPdfBlobUrl(url);
+      setPdfBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
 
       if (downloadDirectly) {
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${(currentResume.personal.name || 'resume').toLowerCase().replace(/\s+/g, '_')}_latex.pdf`;
+        a.download = `${safeSlug(currentResume.personal.name)}_latex.pdf`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -195,17 +231,22 @@ export const LatexStudio: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${(currentResume.personal.name || 'resume').toLowerCase().replace(/\s+/g, '_')}.tex`;
+    a.download = `${safeSlug(currentResume.personal.name)}.tex`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // Copy LaTeX code to clipboard
-  const handleCopyCode = () => {
-    navigator.clipboard.writeText(latexCode);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const handleCopyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(latexCode);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setStatusMessage({ type: 'error', text: 'Could not copy to clipboard. Please copy manually.' });
+    }
   };
 
   // Export to Overleaf
@@ -260,14 +301,18 @@ export const LatexStudio: React.FC = () => {
         .replace(/\\bfseries\b/g, '')
         .replace(/\\itshape\b/g, '')
         .replace(/\\fa[A-Za-z0-9]+\s*/g, '')
+        .replace(/\\textbackslash\{\}/g, '\\')
         .replace(/\\textasciitilde\{\}/g, '~')
         .replace(/\\textasciicircum\{\}/g, '^')
+        .replace(/\\textless\{\}/g, '<')
+        .replace(/\\textgreater\{\}/g, '>')
         .replace(/\\vspace\{[^}]*\}/g, '')
         .replace(/\\hspace\{[^}]*\}/g, '')
         .replace(/\\hfill\s*\{?[^}]*\}?/g, '')
         .replace(/\\noindent/g, '')
         .replace(/\\titlerule/g, '')
-        .replace(/\\\\/g, ' ')
+        .replace(/\\par\b/g, ' ')
+        .replace(/\\\\(?:\[[^\]]*\])?/g, ' ')
         .replace(/\\item\s*/g, '')
         
         // Unescape TeX characters
@@ -285,69 +330,86 @@ export const LatexStudio: React.FC = () => {
         .trim();
     };
 
-    // Extract Name
+    // Extract Name & Headline ONLY from document header before first \section
+    const secSplits = latexCode.split(/\\section\*?\{([^}]+)\}/g);
+    const headerPart = secSplits[0] || latexCode;
+
     let name = 'Your Name';
-    const nameM = latexCode.match(/\\Huge\s+(?:\\bfseries\s+)?(?:\\color\{[^}]+\}\s+)?([^}\\\n]+)/i) ||
-                  latexCode.match(/\\name\{([^}]+)\}/i);
+    const nameM = headerPart.match(/\\Huge\s+(?:\\bfseries\s+)?(?:\\color\{[^}]+\}\s+)?([^}\\\n]+)/i) ||
+                  headerPart.match(/\\name\{([^}]+)\}/i);
     if (nameM) name = cleanLatexText(nameM[1]);
 
-    // Extract Headline / Subtitle
     let headline = '';
-    const headM = latexCode.match(/\\textit\{([^}]+)\}/i);
-    if (headM && headM[1].length < 80) headline = cleanLatexText(headM[1]);
+    const headM = headerPart.match(/\\textit\{([^}]+)\}/i);
+    if (headM && headM[1].length < 100) headline = cleanLatexText(headM[1]);
 
-    // Extract Contacts
+    // Extract Contacts from headerPart
     const contacts: string[] = [];
-    const hrefMatches = Array.from(latexCode.matchAll(/\\href\{([^}]+)\}\{([^}]+)\}/g));
+    const hrefMatches = Array.from(headerPart.matchAll(/\\href\{([^}]+)\}\{([^}]+)\}/g));
     hrefMatches.forEach((m) => {
       const txt = cleanLatexText(m[2]);
       if (txt && !contacts.includes(txt)) contacts.push(txt);
     });
 
-    const phoneM = latexCode.match(/\\faPhone\\\s*([^\s\\$]+)/i) || latexCode.match(/(\+?\d{1,3}[\s-]?)?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{4}/);
+    const phoneM = headerPart.match(/(\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/);
     if (phoneM) {
-      const pTxt = cleanLatexText(phoneM[1] || phoneM[0]);
+      const pTxt = cleanLatexText(phoneM[0]);
       if (pTxt && !contacts.includes(pTxt)) contacts.push(pTxt);
     }
 
-    const emailM = latexCode.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+    const emailM = headerPart.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
     if (emailM && !contacts.includes(emailM[0])) {
       contacts.unshift(emailM[0]);
     }
 
-    // Extract Sections cleanly
-    const sections: { title: string; items: string[]; textBlocks: { boldTitle: string; subtitle: string; date: string; bullets: string[] }[] }[] = [];
-    const secSplits = latexCode.split(/\\section\*?\{([^}]+)\}/g);
+    // Extract Sections cleanly (preserve escaped symbols \% \& \$, and render plain paragraphs like Summary!)
+    const sections: {
+      title: string;
+      plainText: string;
+      items: string[];
+      textBlocks: { boldTitle: string; subtitle: string; date: string; description: string; bullets: string[] }[];
+    }[] = [];
     for (let i = 1; i < secSplits.length; i += 2) {
       const secTitle = cleanLatexText(secSplits[i]);
-      const secRaw = secSplits[i + 1] || '';
+      const secRaw = (secSplits[i + 1] || '').replace(/\\end\{document\}[\s\S]*$/, '');
 
-      // Extract items/bullets from section
-      const itemMatches = Array.from(secRaw.matchAll(/\\item\s+([^\n\\]+)/g));
+      // Extract items/bullets from section without truncating on escaped symbols
+      const itemMatches = Array.from(secRaw.matchAll(/\\item\s+([^\n]+)/g));
       const items = itemMatches.map((m) => cleanLatexText(m[1])).filter(Boolean);
 
       // Extract structured entries like \textbf{Role/Company} ... \hfill {Date}
-      const textBlocks: { boldTitle: string; subtitle: string; date: string; bullets: string[] }[] = [];
-      const entrySplits = secRaw.split(/\\textbf\{([^}]+)\}/g);
-      if (entrySplits.length > 1) {
-        for (let j = 1; j < entrySplits.length; j += 2) {
-          const boldTitle = cleanLatexText(entrySplits[j]);
-          const blockBody = entrySplits[j + 1] || '';
+      const textBlocks: { boldTitle: string; subtitle: string; date: string; description: string; bullets: string[] }[] = [];
+      const isSkillsLike = /skill|technolog|competenc/i.test(secTitle);
+      if (!isSkillsLike && !/certif|achievement|award|honor/i.test(secTitle)) {
+        const entrySplits = secRaw.split(/\\textbf\{((?:[^{}]|\{[^{}]*\})*)\}/g);
+        if (entrySplits.length > 1) {
+          for (let j = 1; j < entrySplits.length; j += 2) {
+            const boldTitle = cleanLatexText(entrySplits[j]);
+            const blockBody = entrySplits[j + 1] || '';
 
-          const dateM = blockBody.match(/\\hfill\s*\{?[^}]*?([A-Za-z0-9\s–\--]+)\}?/);
-          const date = dateM ? cleanLatexText(dateM[1]) : '';
+            const dateM = blockBody.match(/\\hfill\s*\{?\\small(?:\s*\\color\{[^}]+\})?\s*([^}]+)\}?/) ||
+                          blockBody.match(/\\hfill\s*\{?([^}\n]+)\}?/);
+            const date = dateM ? cleanLatexText(dateM[1]) : '';
 
-          const subM = blockBody.match(/\\textit\{([^}]+)\}/);
-          const subtitle = subM ? cleanLatexText(subM[1]) : '';
+            const subM = blockBody.match(/\\textit\{([^}]+)\}(?:\s*,\s*([^\n\\]+))?/);
+            const subtitle = subM
+              ? [cleanLatexText(subM[1]), subM[2] ? cleanLatexText(subM[2]) : ''].filter(Boolean).join(', ')
+              : '';
 
-          const bMatches = Array.from(blockBody.matchAll(/\\item\s+([^\n\\]+)/g));
-          const bullets = bMatches.map((m) => cleanLatexText(m[1])).filter(Boolean);
+            const preList = blockBody.split(/\\begin\{itemize\}/)[0];
+            const descM = !subM ? preList.match(/\\\\\s*([^\n]+)/) : null;
+            const description = descM ? cleanLatexText(descM[1]) : '';
 
-          textBlocks.push({ boldTitle, subtitle, date, bullets });
+            const bMatches = Array.from(blockBody.matchAll(/\\item\s+([^\n]+)/g));
+            const bullets = bMatches.map((m) => cleanLatexText(m[1])).filter(Boolean);
+
+            textBlocks.push({ boldTitle, subtitle, date, description, bullets });
+          }
         }
       }
 
-      sections.push({ title: secTitle, items, textBlocks });
+      const plainText = textBlocks.length === 0 && items.length === 0 ? cleanLatexText(secRaw) : '';
+      sections.push({ title: secTitle, plainText, items, textBlocks });
     }
 
     return (
@@ -380,16 +442,16 @@ export const LatexStudio: React.FC = () => {
                 <h2 className="text-xs font-bold tracking-wider uppercase" style={{ color: '#1e3a8a' }}>{sec.title}</h2>
               </div>
 
-              {/* Render Structured Text Blocks (Experience / Projects / Education) */}
               {sec.textBlocks.length > 0 ? (
                 <div className="space-y-4">
                   {sec.textBlocks.map((tb, tbi) => (
                     <div key={tbi} className="space-y-1">
-                      <div className="flex justify-between items-baseline text-xs font-bold" style={{ color: '#0f172a' }}>
+                      <div className="flex justify-between items-baseline text-xs font-bold gap-2" style={{ color: '#0f172a' }}>
                         <span>{tb.boldTitle}</span>
-                        {tb.date && <span className="text-[11px] font-medium" style={{ color: '#64748b' }}>{tb.date}</span>}
+                        {tb.date && <span className="text-[11px] font-medium shrink-0" style={{ color: '#64748b' }}>{tb.date}</span>}
                       </div>
                       {tb.subtitle && <div className="text-xs font-medium italic" style={{ color: '#334155' }}>{tb.subtitle}</div>}
+                      {tb.description && <p className="text-xs leading-relaxed" style={{ color: '#334155' }}>{tb.description}</p>}
 
                       {tb.bullets.length > 0 && (
                         <ul className="list-disc list-inside space-y-1 text-xs mt-1.5 pl-1" style={{ color: '#334155' }}>
@@ -402,12 +464,13 @@ export const LatexStudio: React.FC = () => {
                   ))}
                 </div>
               ) : sec.items.length > 0 ? (
-                /* Fallback List of Items */
                 <ul className="list-disc list-inside space-y-1.5 text-xs pl-1" style={{ color: '#334155' }}>
                   {sec.items.map((it, iti) => (
                     <li key={iti} className="leading-relaxed">{it}</li>
                   ))}
                 </ul>
+              ) : sec.plainText ? (
+                <p className="text-xs leading-relaxed" style={{ color: '#334155' }}>{sec.plainText}</p>
               ) : null}
             </div>
           ))}
@@ -560,7 +623,10 @@ export const LatexStudio: React.FC = () => {
               <span>{latexCode.length} Chars</span>
             </div>
             <button
-              onClick={() => setLatexCode('')}
+              onClick={() => {
+                setLatexCode('');
+                setIsDirty(true);
+              }}
               className="text-zinc-500 hover:text-zinc-300 text-[11px]"
             >
               Clear Code
@@ -568,8 +634,11 @@ export const LatexStudio: React.FC = () => {
           </div>
 
           <div className="flex-1 flex overflow-hidden font-mono text-xs relative">
-            {/* Line numbers column */}
-            <div className="w-12 bg-zinc-950/80 text-zinc-600 py-3 pr-2 text-right select-none border-r border-white/5 overflow-hidden shrink-0 font-mono text-[11px] leading-6">
+            {/* Line numbers column synced with textarea scroll */}
+            <div
+              ref={lineNumRef}
+              className="w-12 bg-zinc-950/80 text-zinc-600 py-3 pr-2 text-right select-none border-r border-white/5 overflow-hidden shrink-0 font-mono text-[11px] leading-6"
+            >
               {lineNumbers.map((num) => (
                 <div key={num}>{num}</div>
               ))}
@@ -578,8 +647,16 @@ export const LatexStudio: React.FC = () => {
             {/* Monospace Code Editor Textarea */}
             <textarea
               value={latexCode}
-              onChange={(e) => setLatexCode(e.target.value)}
-              placeholder="Paste or type your LaTeX resume code here...\n\ne.g.,\n\documentclass[10pt,a4paper]{article}\n\begin{document}\n..."
+              onChange={(e) => {
+                setLatexCode(e.target.value);
+                setIsDirty(true);
+              }}
+              onScroll={(e) => {
+                if (lineNumRef.current) {
+                  lineNumRef.current.scrollTop = e.currentTarget.scrollTop;
+                }
+              }}
+              placeholder={`Paste or type your LaTeX resume code here...\n\ne.g.,\n\\documentclass[10pt,a4paper]{article}\n\\begin{document}\n...`}
               className="flex-1 bg-transparent text-zinc-200 p-3 leading-6 focus:outline-none resize-none custom-scrollbar font-mono text-xs border-none"
               spellCheck={false}
             />

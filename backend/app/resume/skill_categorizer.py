@@ -92,27 +92,79 @@ GENERIC_NOISE_WORDS = {
 }
 
 
-def classify_single_skill(skill_name: str) -> str:
+def _strip_skill_punctuation(raw: str) -> str:
+    """Trim stray punctuation while preserving leading dots on names like .NET."""
+    cleaned = re.sub(r"^[\s•·\-\~–—:,;]+|[\s•·\-\~–—:,;.]+$", "", raw.strip())
+    if cleaned.startswith(".") and not re.match(r"^\.[a-zA-Z0-9]", cleaned):
+        cleaned = cleaned.lstrip(".")
+    return cleaned.strip()
+
+
+def _matches_skill_term(term: str, text_lower: str) -> bool:
+    """Match a skill term on non-alphanumeric boundaries so C++, C#, and .NET work."""
+    pattern = r"(?<![a-zA-Z0-9_])" + re.escape(term) + r"(?![a-zA-Z0-9_])"
+    return bool(re.search(pattern, text_lower))
+
+
+def _map_suggested_category(suggested_cat: str) -> str:
+    if not suggested_cat:
+        return ""
+    s_lower = suggested_cat.lower()
+    if "lang" in s_lower:
+        return "Languages"
+    if "front" in s_lower or "web" in s_lower:
+        return "Frontend"
+    if "back" in s_lower or "api" in s_lower or "server" in s_lower:
+        return "Backend"
+    if "data" in s_lower or "db" in s_lower:
+        return "Databases"
+    if "cloud" in s_lower or "devops" in s_lower or "infra" in s_lower:
+        return "DevOps"
+    if "ai" in s_lower or "ml" in s_lower or "gen" in s_lower or "agent" in s_lower:
+        return "AI/ML / GenAI"
+    if "tool" in s_lower or "ide" in s_lower:
+        return "Developer Tools"
+    if "cs" in s_lower or "concept" in s_lower or "core" in s_lower:
+        return "Core CS"
+    return ""
+
+
+def _canonical_casing(matched_term: str, original_text: str) -> str:
+    """Preserve original casing from source text when matching a taxonomy term."""
+    pattern = r"(?<![a-zA-Z0-9_])" + re.escape(matched_term) + r"(?![a-zA-Z0-9_])"
+    match = re.search(pattern, original_text, flags=re.IGNORECASE)
+    if match:
+        return match.group(0)
+    return matched_term.upper() if len(matched_term) <= 3 else matched_term.title()
+
+
+def classify_single_skill(skill_name: str, suggested_cat: str = "") -> str:
     """Classify a single skill string into one of the 9 categories."""
     if not skill_name:
         return "Others"
-    
-    clean_skill = skill_name.strip().lower()
-    clean_skill = re.sub(r"^[\s•·\-\~–—:,;.]+|[\s•·\-\~–—:,;.]+$", "", clean_skill)
-    
-    # 1. Exact match against taxonomy
-    for cat, skills_set in SKILL_TAXONOMY.items():
-        if clean_skill in skills_set:
-            return cat
-    
-    # 2. Word boundary or sub-phrase matching
+
+    clean_skill = _strip_skill_punctuation(skill_name).lower()
+    preferred = _map_suggested_category(suggested_cat)
+
+    # 1. Exact match against taxonomy (prefer suggested category on ambiguity like LoRa/LoRA)
+    exact_matches = [cat for cat, skills_set in SKILL_TAXONOMY.items() if clean_skill in skills_set]
+    if exact_matches:
+        if preferred in exact_matches:
+            return preferred
+        return exact_matches[0]
+
+    # 2. Boundary-safe sub-phrase matching (prefer suggested category on ambiguity)
+    sub_matches = []
     for cat, skills_set in SKILL_TAXONOMY.items():
         for item in skills_set:
-            if len(item) >= 2:
-                # Match word boundary
-                if re.search(r"\b" + re.escape(item) + r"\b", clean_skill):
-                    return cat
-                
+            if len(item) >= 2 and _matches_skill_term(item, clean_skill):
+                sub_matches.append(cat)
+                break
+    if sub_matches:
+        if preferred in sub_matches:
+            return preferred
+        return sub_matches[0]
+
     return "Others"
 
 
@@ -129,45 +181,47 @@ def categorize_skills(raw_skills: List[Union[SkillGroup, dict, str]]) -> List[Sk
     def add_skill(sk: str, suggested_cat: str = ""):
         if not sk:
             return
-        
-        sk_clean = sk.strip()
-        # Clean leading/trailing punctuation artifacts (. , - ~ : ; etc.)
-        sk_clean = re.sub(r"^[\s•·\-\~–—:,;.]+|[\s•·\-\~–—:,;.]+$", "", sk_clean)
-        
+
+        sk_clean = _strip_skill_punctuation(sk)
         if not sk_clean or sk_clean in (".", "-", "~", ":", ";", ",", "by", "updates", "2.0"):
             return
-        
-        # Check if skill string contains a header prefix like "Languages: C, C++" or "Frontend: React.js"
-        colon_match = re.match(r"^([A-Za-z0-9\s/&]+)[:\s]+(.+)$", sk_clean)
+
+        # Only treat an explicit colon as a category header (never split multi-word skills on spaces)
+        colon_match = re.match(r"^([A-Za-z0-9\s/&+]+)\s*:\s*(.+)$", sk_clean)
         if colon_match:
             hdr_cat = colon_match.group(1).strip()
             sk_rest = colon_match.group(2).strip()
-            for sub_sk in re.split(r"[,|•·;\n–—]", sk_rest):
-                add_skill(sub_sk, suggested_cat=hdr_cat)
-            return
+            if hdr_cat.lower() not in ("http", "https", "mailto") and not sk_rest.startswith("//"):
+                for sub_sk in re.split(r"[,|•·;\n–—]", sk_rest):
+                    add_skill(sub_sk, suggested_cat=hdr_cat)
+                return
 
         # Always split comma/bullet-separated lists of skills
-        if any(sep in sk_clean for sep in [",", "|", ";", "\n", "•", "·"]) and not colon_match:
+        if any(sep in sk_clean for sep in [",", "|", ";", "\n", "•", "·"]):
             tokens = re.split(r"[,|;\n•·]", sk_clean)
             if len(tokens) > 1:
                 for token in tokens:
                     add_skill(token, suggested_cat=suggested_cat)
                 return
 
-        # If a string is a descriptive phrase or bullet fragment (e.g. > 2 words) containing a taxonomy skill
+        # If a string is a descriptive phrase or bullet fragment (> 2 words, not itself a known taxonomy skill)
         lower_sk = sk_clean.lower()
+        is_known_exact = any(lower_sk in skills_set for skills_set in SKILL_TAXONOMY.values())
         exact_match = None
-        for cat_k, skills_set in SKILL_TAXONOMY.items():
-            for item in skills_set:
-                if len(item) >= 2 and re.search(r"\b" + re.escape(item) + r"\b", lower_sk):
-                    exact_match = (cat_k, item)
-                    break
-            if exact_match:
-                break
+        if not is_known_exact and len(sk_clean.split()) > 2:
+            preferred = _map_suggested_category(suggested_cat)
+            candidates = []
+            for cat_k, skills_set in SKILL_TAXONOMY.items():
+                for item in skills_set:
+                    if len(item) >= 2 and _matches_skill_term(item, lower_sk):
+                        candidates.append((cat_k, item))
+                        break
+            if candidates:
+                exact_match = next((c for c in candidates if c[0] == preferred), candidates[0])
 
-        if exact_match and len(sk_clean.split()) > 2:
+        if exact_match:
             cat, matched_term = exact_match
-            canonical_skill = matched_term.upper() if len(matched_term) <= 4 else matched_term.title()
+            canonical_skill = _canonical_casing(matched_term, sk_clean)
             add_skill(canonical_skill, suggested_cat=cat)
             return
 
@@ -178,28 +232,13 @@ def categorize_skills(raw_skills: List[Union[SkillGroup, dict, str]]) -> List[Sk
             return
 
         # Determine best category
-        cat = classify_single_skill(sk_clean)
+        cat = classify_single_skill(sk_clean, suggested_cat=suggested_cat)
         if cat == "Others":
             if lower_sk in GENERIC_NOISE_WORDS or re.search(r"^\d+(\.\d+)?%?$", lower_sk):
                 return
-            if suggested_cat:
-                s_lower = suggested_cat.lower()
-                if "lang" in s_lower:
-                    cat = "Languages"
-                elif "front" in s_lower or "web" in s_lower:
-                    cat = "Frontend"
-                elif "back" in s_lower or "api" in s_lower or "server" in s_lower:
-                    cat = "Backend"
-                elif "data" in s_lower or "db" in s_lower:
-                    cat = "Databases"
-                elif "cloud" in s_lower or "devops" in s_lower or "infra" in s_lower:
-                    cat = "DevOps"
-                elif "ai" in s_lower or "ml" in s_lower or "gen" in s_lower or "agent" in s_lower:
-                    cat = "AI/ML / GenAI"
-                elif "tool" in s_lower or "ide" in s_lower:
-                    cat = "Developer Tools"
-                elif "cs" in s_lower or "concept" in s_lower or "core" in s_lower:
-                    cat = "Core CS"
+            mapped = _map_suggested_category(suggested_cat)
+            if mapped:
+                cat = mapped
 
         seen_skills.add(lower_sk)
         category_map[cat].append(sk_clean)

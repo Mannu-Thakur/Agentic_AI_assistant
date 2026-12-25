@@ -1,8 +1,31 @@
 import { apiRequest, BASE_URL } from './api';
+import { useAuthStore } from '../store/authStore';
+import { ProviderKeyManager } from './providerKeyManager';
 import {
   ResumeData, JDAnalysis, ATSScoreBreakdown,
   DiffResponse, TemplateType, ExportFormat
 } from '../types/resume';
+
+function getBinaryRequestHeaders(): Record<string, string> {
+  const token = useAuthStore.getState().token;
+  const allKeys = ProviderKeyManager.refresh();
+  return {
+    'Content-Type': 'application/json',
+    'x-api-keys': JSON.stringify(allKeys),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
+
+async function parseErrorDetail(response: Response, fallback: string): Promise<string> {
+  try {
+    const data = await response.json();
+    if (typeof data?.detail === 'string' && data.detail) return data.detail;
+    if (typeof data?.message === 'string' && data.message) return data.message;
+  } catch {
+    // Non-JSON error body
+  }
+  return fallback;
+}
 
 export const resumeApi = {
   async analyzeResume(file: File): Promise<{
@@ -12,6 +35,7 @@ export const resumeApi = {
     section_confidences?: Record<string, number>;
     raw_text_length: number;
     parsing_method: string;
+    resume_layout?: string;
   }> {
     const formData = new FormData();
     formData.append('file', file);
@@ -88,7 +112,6 @@ export const resumeApi = {
     resume: ResumeData;
     template?: TemplateType;
   }): Promise<{ latex_code: string }> {
-
     return apiRequest('/resume/preview-latex', {
       method: 'POST',
       json: params,
@@ -100,18 +123,16 @@ export const resumeApi = {
     format: ExportFormat;
     template?: TemplateType;
   }): Promise<Blob> {
-    const token = localStorage.getItem('access_token') || sessionStorage.getItem('access_token');
     const response = await fetch(`${BASE_URL}/resume/export`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
+      credentials: 'include',
+      headers: getBinaryRequestHeaders(),
       body: JSON.stringify(params),
     });
 
     if (!response.ok) {
-      throw new Error(`Export failed with status ${response.status}`);
+      const msg = await parseErrorDetail(response, `Export failed with status ${response.status}`);
+      throw new Error(msg);
     }
 
     return response.blob();
@@ -123,38 +144,41 @@ export const resumeApi = {
         method: 'POST',
         json: { latex_code: latexCode },
       });
-    } catch {
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      const isNetworkErr = err instanceof TypeError || msg.includes('Failed to fetch') || msg.includes('NetworkError');
+      if (!isNetworkErr) {
+        throw err;
+      }
       const fallback = parseLatexClientFallback(latexCode);
-      return { resume: fallback, message: 'Parsed LaTeX code successfully.' };
+      return { resume: fallback, message: 'Parsed LaTeX code offline (server unreachable).' };
     }
   },
 
   async compileLatex(params: { latex_code: string; template?: TemplateType }): Promise<Blob> {
-    const token = localStorage.getItem('access_token') || sessionStorage.getItem('access_token');
+    let response: Response;
     try {
-      const response = await fetch(`${BASE_URL}/resume/compile-latex`, {
+      response = await fetch(`${BASE_URL}/resume/compile-latex`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
+        credentials: 'include',
+        headers: getBinaryRequestHeaders(),
         body: JSON.stringify(params),
       });
-
-      if (response.ok) {
-        return await response.blob();
-      }
     } catch {
-      // Fallback to export endpoint
+      const parsedResume = parseLatexClientFallback(params.latex_code);
+      return resumeApi.downloadExport({
+        resume: parsedResume,
+        format: 'pdf',
+        template: params.template || 'modern',
+      });
     }
 
-    // High-reliability Fallback using export endpoint
-    const parsedResume = parseLatexClientFallback(params.latex_code);
-    return resumeApi.downloadExport({
-      resume: parsedResume,
-      format: 'pdf',
-      template: params.template || 'modern'
-    });
+    if (!response.ok) {
+      const msg = await parseErrorDetail(response, `PDF compilation failed with status ${response.status}`);
+      throw new Error(msg);
+    }
+
+    return response.blob();
   },
 };
 
@@ -238,12 +262,24 @@ export function parseLatexClientFallback(latexCode: string): ResumeData {
   const headM = processedCode.match(/\\headline\{([^}]+)\}/i);
   if (headM) headline = cleanStr(headM[1]);
 
+  // Extract Skills
+  const skills: any[] = [];
+  const skillsSection = processedCode.match(/\\section\*?\{(?:Skills|Technical Skills|Technologies)\}([\s\S]*?)(?=\\section|\\end\{document\}|$)/i);
+  if (skillsSection) {
+    const skillItems = skillsSection[1].matchAll(/\\item\s+(?:\\textbf\{([^}]+)\}:?\s*)?([^\n]+)/g);
+    for (const m of skillItems) {
+      const cat = cleanStr(m[1] || 'Technical Skills').replace(/:$/, '').trim();
+      const list = cleanStr(m[2]).split(',').map((s) => s.trim()).filter(Boolean);
+      if (list.length > 0) skills.push({ category: cat, skills: list });
+    }
+  }
+
   // Extract Experience
   const experience: any[] = [];
-  const expSection = processedCode.match(/\\section\*?\{(?:Experience|Work Experience|Employment)\}([\s\S]*?)(?=\\section|$)/i);
+  const expSection = processedCode.match(/\\section\*?\{(?:Experience|Work Experience|Employment)\}([\s\S]*?)(?=\\section|\\end\{document\}|$)/i);
   if (expSection) {
     const bullets: string[] = [];
-    const itemMatches = expSection[1].matchAll(/\\item\s+([^\n\\]+)/g);
+    const itemMatches = expSection[1].matchAll(/\\item\s+([^\n]+)/g);
     for (const match of itemMatches) {
       const b = cleanStr(match[1]);
       if (b) bullets.push(b);
@@ -259,7 +295,8 @@ export function parseLatexClientFallback(latexCode: string): ResumeData {
         start_date: cleanStr(subheadM[4]),
         end_date: 'Present',
         is_current: true,
-        bullets
+        bullets,
+        technologies: [],
       });
     } else if (bullets.length > 0) {
       experience.push({
@@ -270,14 +307,15 @@ export function parseLatexClientFallback(latexCode: string): ResumeData {
         start_date: '',
         end_date: 'Present',
         is_current: true,
-        bullets
+        bullets,
+        technologies: [],
       });
     }
   }
 
   // Extract Education
   const education: any[] = [];
-  const eduSection = processedCode.match(/\\section\*?\{(?:Education|Academic Background)\}([\s\S]*?)(?=\\section|$)/i);
+  const eduSection = processedCode.match(/\\section\*?\{(?:Education|Academic Background)\}([\s\S]*?)(?=\\section|\\end\{document\}|$)/i);
   if (eduSection) {
     const eduSubhead = eduSection[1].match(/\\resumeSubheading\{([^}]+)\}\{([^}]+)\}\{([^}]+)\}\{([^}]+)\}/i);
     if (eduSubhead) {
@@ -288,7 +326,10 @@ export function parseLatexClientFallback(latexCode: string): ResumeData {
         field_of_study: '',
         location: cleanStr(eduSubhead[2]),
         start_date: cleanStr(eduSubhead[4]),
-        end_date: ''
+        end_date: '',
+        gpa: '',
+        honors: '',
+        relevant_courses: [],
       });
     }
   }
@@ -297,7 +338,7 @@ export function parseLatexClientFallback(latexCode: string): ResumeData {
     personal: { name, email, phone, location, linkedin, github, website: '', portfolio: '' },
     headline,
     summary,
-    skills: [],
+    skills,
     experience,
     projects: [],
     education,

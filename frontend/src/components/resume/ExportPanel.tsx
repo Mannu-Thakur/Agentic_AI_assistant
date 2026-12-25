@@ -1,16 +1,21 @@
 import React, { useState, useEffect } from 'react';
-import { Download, FileText, Code, FileJson, Copy, Check, Eye, FileCode } from 'lucide-react';
+import { Download, FileText, Code, FileJson, Copy, Check, Eye, FileCode, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { useResumeStore } from '../../store/resumeStore';
 import { resumeApi } from '../../services/resumeApi';
 import { ExportFormat } from '../../types/resume';
 
+const safeSlug = (name: string) =>
+  (name || 'resume').toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 30) || 'resume';
+
 export const ExportPanel: React.FC = () => {
   const { currentResume, selectedTemplate } = useResumeStore();
   const [downloading, setDownloading] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // LaTeX Preview & Copy states
   const [latexCode, setLatexCode] = useState<string>('');
   const [loadingLatex, setLoadingLatex] = useState<boolean>(false);
+  const [latexError, setLatexError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
   const [showLatexViewer, setShowLatexViewer] = useState<boolean>(false);
 
@@ -20,6 +25,7 @@ export const ExportPanel: React.FC = () => {
     let isMounted = true;
     const fetchLatex = async () => {
       setLoadingLatex(true);
+      setLatexError(null);
       try {
         const res = await resumeApi.getLatexPreview({
           resume: currentResume,
@@ -28,18 +34,21 @@ export const ExportPanel: React.FC = () => {
         if (isMounted) {
           setLatexCode(res.latex_code);
         }
-      } catch (err) {
-        console.error('Failed to load LaTeX preview:', err);
+      } catch (err: any) {
+        if (isMounted) {
+          setLatexError(err?.message || 'Failed to generate LaTeX preview.');
+        }
       } finally {
         if (isMounted) setLoadingLatex(false);
       }
     };
-    fetchLatex();
+    void fetchLatex();
     return () => { isMounted = false; };
   }, [showLatexViewer, currentResume, selectedTemplate]);
 
   const handleExport = async (format: ExportFormat) => {
     setDownloading(format);
+    setStatusMsg(null);
     try {
       const blob = await resumeApi.downloadExport({
         resume: currentResume,
@@ -50,15 +59,15 @@ export const ExportPanel: React.FC = () => {
       const url = window.URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      const nameSlug = (currentResume.personal.name || 'resume').toLowerCase().replace(/\s+/g, '_');
       const ext = format === 'markdown' ? 'md' : format === 'latex' ? 'tex' : format;
-      link.setAttribute('download', `${nameSlug}_resume.${ext}`);
+      link.setAttribute('download', `${safeSlug(currentResume.personal.name)}_resume.${ext}`);
       document.body.appendChild(link);
       link.click();
       link.remove();
-      window.URL.revokeObjectURL(url);
+      setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+      setStatusMsg({ type: 'success', text: `Downloaded ${format.toUpperCase()} resume (${selectedTemplate} template).` });
     } catch (err: any) {
-      alert(err.message || `Failed to export ${format.toUpperCase()}`);
+      setStatusMsg({ type: 'error', text: err.message || `Failed to export ${format.toUpperCase()}.` });
     } finally {
       setDownloading(null);
     }
@@ -70,8 +79,8 @@ export const ExportPanel: React.FC = () => {
       await navigator.clipboard.writeText(latexCode);
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
-    } catch (err) {
-      console.error('Failed to copy to clipboard', err);
+    } catch {
+      setStatusMsg({ type: 'error', text: 'Could not copy to clipboard. Please select and copy manually.' });
     }
   };
 
@@ -94,6 +103,32 @@ export const ExportPanel: React.FC = () => {
           Download or copy your tailored resume in PDF, LaTeX (.tex), DOCX, Markdown, or JSON formats.
         </p>
       </div>
+
+      {/* Inline Status Banner */}
+      {statusMsg && (
+        <div
+          role={statusMsg.type === 'error' ? 'alert' : 'status'}
+          className={`flex items-start space-x-2.5 px-4 py-3 rounded-2xl border text-xs ${
+            statusMsg.type === 'error'
+              ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+              : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+          }`}
+        >
+          {statusMsg.type === 'error' ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+          )}
+          <span className="flex-1 leading-relaxed">{statusMsg.text}</span>
+          <button
+            onClick={() => setStatusMsg(null)}
+            className="opacity-70 hover:opacity-100 font-bold px-1"
+            aria-label="Dismiss message"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {/* Export Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -210,6 +245,11 @@ export const ExportPanel: React.FC = () => {
               <div className="py-12 flex flex-col items-center justify-center space-y-2 text-zinc-400 text-xs">
                 <div className="w-6 h-6 border-2 border-fuchsia-500 border-t-transparent rounded-full animate-spin" />
                 <span>Generating LaTeX source code...</span>
+              </div>
+            ) : latexError ? (
+              <div className="py-8 flex flex-col items-center justify-center space-y-2 text-rose-300 text-xs">
+                <AlertCircle className="w-6 h-6 text-rose-400" />
+                <span>{latexError}</span>
               </div>
             ) : (
               <pre className="text-[11px] font-mono text-zinc-300 leading-relaxed max-h-[380px] overflow-y-auto custom-scrollbar p-4 bg-zinc-900/60 rounded-xl border border-white/5 select-all whitespace-pre-wrap break-words">

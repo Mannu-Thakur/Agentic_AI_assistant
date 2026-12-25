@@ -8,13 +8,14 @@ Reuses existing auth (get_current_user) and provider ecosystem.
 from __future__ import annotations
 
 import io
+import json
 import os
 import tempfile
 import uuid
 import logging
-from typing import Optional
+from typing import Dict, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status, Response
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.api.auth import get_current_user_optional
@@ -44,6 +45,25 @@ logger = logging.getLogger("app.resume.routes")
 router = APIRouter(prefix="/resume", tags=["AI Resume Builder"])
 
 
+def _extract_byok_keys(request: Request) -> Dict[str, str]:
+    """Read optional client-supplied BYOK keys from x-api-keys header without logging them."""
+    raw = request.headers.get("x-api-keys")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {}
+        return {
+            str(k).lower().strip(): str(v).strip()
+            for k, v in parsed.items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
+    except (TypeError, ValueError, json.JSONDecodeError):
+        logger.warning("[ResumeRoutes] Ignoring malformed x-api-keys header")
+        return {}
+
+
 @router.get("/health", response_model=HealthResponse)
 async def resume_health():
     """Health check for the resume builder subsystem."""
@@ -52,6 +72,7 @@ async def resume_health():
 
 @router.post("/analyze", response_model=AnalyzeResumeResponse)
 async def analyze_resume(
+    request: Request,
     file: UploadFile = File(...),
     current_user: Optional[UserOut] = Depends(get_current_user_optional),
 ):
@@ -69,10 +90,22 @@ async def analyze_resume(
         )
 
     contents = await file.read()
+    if not contents:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty. Please choose a valid resume file.",
+        )
     if len(contents) > 15 * 1024 * 1024:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="File size exceeds 15 MB limit.",
+        )
+
+    # Reject legacy binary OLE .doc files with a clear actionable message
+    if ext == "doc" and contents.startswith(b"\xd0\xcf\x11\xe0"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Legacy binary .doc files are not supported. Please save or export as .docx or .pdf and upload again.",
         )
 
     # Save to temp file for parsing
@@ -81,8 +114,9 @@ async def analyze_resume(
     with open(temp_path, "wb") as f:
         f.write(contents)
 
+    api_keys = _extract_byok_keys(request)
     try:
-        result = await parse_resume_file(temp_path, ext)
+        result = await parse_resume_file(temp_path, ext, api_keys=api_keys or None)
         return AnalyzeResumeResponse(
             resume=result["resume"],
             parse_confidence=result["parse_confidence"],
@@ -90,6 +124,13 @@ async def analyze_resume(
             section_confidences=result.get("section_confidences", {}),
             raw_text_length=result["raw_text_length"],
             parsing_method=result["parsing_method"],
+            resume_layout=result.get("resume_layout", ""),
+        )
+    except ValueError as val_exc:
+        logger.warning(f"[ResumeRoutes] Analysis validation error: {val_exc}")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(val_exc),
         )
     except Exception as exc:
         logger.error(f"[ResumeRoutes] Analysis failed: {exc}")
@@ -107,6 +148,7 @@ async def analyze_resume(
 
 @router.post("/analyze-jd", response_model=AnalyzeJDResponse)
 async def analyze_jd_endpoint(
+    request: Request,
     req: AnalyzeJDRequest,
     current_user: Optional[UserOut] = Depends(get_current_user_optional),
 ):
@@ -114,8 +156,9 @@ async def analyze_jd_endpoint(
     Analyze a Job Description.
     Extracts required skills, preferred skills, technologies, experience level, and ATS keywords into structured JSON.
     """
+    api_keys = _extract_byok_keys(request)
     try:
-        jd_analysis = await analyze_job_description(req.jd_text)
+        jd_analysis = await analyze_job_description(req.jd_text, api_keys=api_keys or None)
         return AnalyzeJDResponse(
             jd_analysis=jd_analysis,
             keyword_count=len(jd_analysis.keywords),
@@ -131,6 +174,7 @@ async def analyze_jd_endpoint(
 
 @router.post("/tailor", response_model=TailorResumeResponse)
 async def tailor_resume_endpoint(
+    request: Request,
     req: TailorResumeRequest,
     current_user: Optional[UserOut] = Depends(get_current_user_optional),
 ):
@@ -138,8 +182,9 @@ async def tailor_resume_endpoint(
     Tailor resume content using AI for a specific Job Description.
     Operates strictly on structured ResumeData JSON — never raw formatting.
     """
+    api_keys = _extract_byok_keys(request)
     try:
-        return await ResumeService.tailor_resume(req)
+        return await ResumeService.tailor_resume(req, api_keys=api_keys or None)
     except Exception as exc:
         logger.error(f"[ResumeRoutes] Tailoring failed: {exc}")
         raise HTTPException(
@@ -188,12 +233,14 @@ async def compute_diff_endpoint(
 
 @router.post("/suggest", response_model=SuggestionResult)
 async def apply_suggestion_endpoint(
+    request: Request,
     req: ApplySuggestionRequest,
     current_user: Optional[UserOut] = Depends(get_current_user_optional),
 ):
     """
     Apply a one-click AI improvement suggestion to the resume.
     """
+    api_keys = _extract_byok_keys(request)
     try:
         return await ResumeService.apply_suggestion(
             resume=req.resume,
@@ -201,6 +248,7 @@ async def apply_suggestion_endpoint(
             jd=req.jd_analysis,
             api_key=req.api_key,
             model=req.model,
+            api_keys=api_keys or None,
         )
     except Exception as exc:
         logger.error(f"[ResumeRoutes] Suggestion application failed: {exc}")
